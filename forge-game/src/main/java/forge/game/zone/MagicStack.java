@@ -858,6 +858,21 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
         return stack.peekFirst().getSpellAbility();
     }
 
+    /**
+     * Puts the given stack entries, which must be the top ones, back in a new order (bottom first). Used by MTGA Forge, where the player
+     * orders simultaneous triggers after they went on the stack.
+     */
+    public final void reorderTop(final List<SpellAbilityStackInstance> bottomToTop) {
+        if (bottomToTop.size() < 2) return;
+        java.util.Iterator<SpellAbilityStackInstance> it = stack.iterator();
+        for (int i = 0; i < bottomToTop.size(); i++) {
+            if (!it.hasNext() || !bottomToTop.contains(it.next())) return;      // not the top entries: leave the stack alone
+        }
+        stack.removeAll(bottomToTop);
+        for (SpellAbilityStackInstance si : bottomToTop) stack.addFirst(si);
+        game.updateStackForView();
+    }
+
     public final void remove(final SpellAbilityStackInstance si) {
         stack.remove(si);
         frozenStack.remove(si);

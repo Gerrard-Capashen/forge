@@ -371,7 +371,15 @@ public final class StateSync {
         return c.isAdventureCard() && c.getCurrentStateName() == forge.card.CardStateName.Secondary;
     }
 
+    /** The printed card behind a face-down card (a foretold card in exile). */
+    private int faceUpGrp(Card c) {
+        int g = c.hasState(forge.card.CardStateName.Original) ? db.grpId(c.getState(forge.card.CardStateName.Original).getName()) : 0;
+        return g != 0 ? g : db.grpId("Face-Down Creature");
+    }
+
     public int grpIdOf(Card c) {
+        // a card exiled face down (foretold) is shown to its owner as itself; actions on it (cast for the foretell cost) name the same card
+        if (c.isFaceDown() && c.isInZone(ZoneType.Exile)) return faceUpGrp(c);
         // face-down permanents (morph, manifest, disguise, cloak) have no name in Forge: the client's own
         // "Face-Down Creature" (a 2/2 without abilities) stands for them
         if (c.isFaceDown()) {
@@ -680,6 +688,20 @@ public final class StateSync {
         return lookedTop.contains(c.getId()) && hasMayLookSource();
     }
 
+    /**
+     * A permanent's MayLookAt static covers this hand card (Telepathy: AffectedZone$ Hand). Card.mayPlayerLook alone is not enough: a card
+     * drawn from a revealed library top (Lantern of Insight) keeps that permission for a moment, and the opponent's draw showed face-up.
+     */
+    private boolean revealsHand(Card c) {
+        for (Card bf : game.getCardsIn(ZoneType.Battlefield)) {
+            for (forge.game.staticability.StaticAbility st : bf.getStaticAbilities()) {
+                if (!st.hasParam("MayLookAt") || !st.getParamOrDefault("AffectedZone", "").contains("Hand")) continue;
+                if (c.isValid(st.getParamOrDefault("Affected", "Card").split(","), bf.getController(), bf, null)) return true;
+            }
+        }
+        return false;
+    }
+
     private final Set<Integer> lookedTop = new HashSet<>();      // library top cards the human was allowed to look at
 
     private boolean hasMayLookSource() {
@@ -826,8 +848,12 @@ public final class StateSync {
             if ((c.getType().isScheme() || c.getType().isVanguard()) && grpIdOf(c) == 0) continue;       // a scheme / avatar the client has no row for (card DB built before Archenemy / Momir)
             int iid = track(s, c, zid);
             z.addObjectInstanceIds(iid);
+            // "Your opponents play with their hands revealed" (Telepathy, MayLookAt on their hand): the card is known, shown face-up in their hand
+            // like a revealed one (a RevealedCard object over the hidden card)
+            if (hidden && t == ZoneType.Hand && c.mayPlayerLook(human) && revealsHand(c)) knownCards.add(c.getId());
             s.objs.put(iid, objectInfo(s, c, iid, zid, t, hidden && !revealed.contains(c.getId()) && !keptRevealed(c)));
             if (t == ZoneType.Battlefield && c.isRoom()) addRoomHalves(s, z, c, iid, zid);
+            if (t == ZoneType.Battlefield && c.hasMergedCard()) addMutationChildren(s, c, iid);
         }
         s.zones.put(zid, z.build());
     }
@@ -947,6 +973,43 @@ public final class StateSync {
         return startMaxId >= 0 && !c.isToken() && !c.isCopiedSpell() && c.getId() > startMaxId && !c.isEmblem() && !c.getType().isDungeon();
     }
 
+    /**
+     * A mutated permanent (Forge: the battlefield card holds the merged cards, the top one's characteristics applied as a clone state). Arena
+     * keeps the permanent's own card as grpId with the top card as overlayGrpId, and every other merged card as an object of its own with
+     * the battlefield's zoneId that the battlefield zone does NOT list, tied to the permanent by a LayeredEffect annotation (abilityGrpId
+     * 203 = Mutate, isTop). From those the client lists "Mutations: ..." on the card, adds the children's abilities to its text and draws
+     * the mutate count badge. The mutating spell keeps its stack id: it leaves the stack listing without a ZoneTransfer, the client takes
+     * that as a deletion and, seeing the id as a mutation child (MutationMergeUXEvent.IsZoneTransferDueToMutate), plays the merge onto the
+     * permanent. An object with zoneId 0 counts as still present (GameState.ObjectIds), so no merge ran and the card stayed on the stack.
+     */
+    private void addMutationChildren(Snapshot s, Card parent, int parentIid) {
+        Card top = parent.getTopMergedCard();
+        for (Card child : parent.getMergedCards()) {
+            if (child == parent || child.getId() == parent.getId()) continue;
+            String key = "c" + child.getId();
+            Integer cur = iidByKey.get(key);
+            int iid;
+            if (cur != null && zoneByKey.getOrDefault(key, -1) == Z_STACK) {      // the mutating spell becomes the child under the same id
+                iid = cur;
+                s.binds.put(key, new int[] {cur, Z_BF});
+                s.forgeIds.add(child.getId());
+            } else {
+                iid = track(s, child, Z_BF);
+            }
+            s.objs.put(iid, objectInfo(s, child, iid, Z_BF, ZoneType.Merged, false));
+            s.persistent.put("mutate:" + parentIid + ":" + iid, AnnotationInfo.newBuilder().setAffectorId(iid).addAffectedIds(parentIid)
+                    .addType(AnnotationType.AnnotationType_LayeredEffect)
+                    .addDetails(intDetail("abilityGrpId", 203)).addDetails(intDetail("isTop", child == top ? 1 : 0))
+                    .addDetails(intDetail("effect_id", 7_000_000 + iid)));
+        }
+    }
+
+    /** The permanent's own printed card under a mutation (Forge's current name is the top card's). */
+    private int mutationBaseGrp(Card c) {
+        int g = c.hasState(forge.card.CardStateName.Original) ? db.grpId(c.getState(forge.card.CardStateName.Original).getName()) : 0;
+        return g != 0 ? g : grpIdOf(c);
+    }
+
     /** Instance id for c now in zone zid; a zone change allocates a new id (recorded as an IdChange). */
     private int track(Snapshot s, Card c, int zid) {
         if (startMaxId < 0) {      // the game's first state: every card it starts with exists now
@@ -989,12 +1052,31 @@ public final class StateSync {
         GameObjectInfo.Builder o = GameObjectInfo.newBuilder().setInstanceId(iid).setZoneId(zid)
                 .setType(GameObjectType.GameObjectType_Card)      // GameObjectType_Adventure breaks the client's source lookup (NRE)
                 .setOwnerSeatId(owner).setControllerSeatId(controller);
+        // a card exiled face down (foretold, Hideaway...): its owner may look at it, the opponent sees a card back. Arena sends the owner the
+        // real card (Private, viewer = the owner: the client then draws it face-up) and marks it with a FaceDown annotation whose REASON says
+        // why (Foretell: the client's foretold frame); before, it went out as the "Face-Down Creature" 2/2 to both players
+        boolean exiledFaceDown = t == ZoneType.Exile && c.isFaceDown();
+        if (exiledFaceDown) {
+            AnnotationInfo.Builder fd = AnnotationInfo.newBuilder().addAffectedIds(iid).addType(AnnotationType.AnnotationType_FaceDown)
+                    .addDetails(intDetail("REASON", c.isForetold() ? 5 : 1));      // ReasonFaceDown_Foretell / _MovedFaceDown
+            if (c.isForetold()) {
+                for (CardDb.Ability a : db.abilities(faceUpGrp(c))) {
+                    if (a.text() != null && a.text().startsWith("Foretell")) { fd.addDetails(intDetail("abilityGrpId", a.id())); break; }
+                }
+            }
+            s.persistent.put("facedown:" + iid, fd);
+            if (!c.mayPlayerLook(human)) return o.setVisibility(Visibility.Visibility_Hidden).setIsFacedown(true).build();
+        }
         if (hidden) {
             return o.setVisibility(Visibility.Visibility_Hidden).build();
         }
-        int grp = grpIdOf(c);
-        o.setGrpId(grp).setOverlayGrpId(grp);
-        if (c.isFaceDown()) o.setIsFacedown(true);
+        int grp = exiledFaceDown ? faceUpGrp(c) : grpIdOf(c);
+        int overlay = grp;
+        boolean mutated = t == ZoneType.Battlefield && c.hasMergedCard();
+        if (mutated) grp = mutationBaseGrp(c);      // the permanent's own card; the top card is the overlay (see addMutationChildren)
+        o.setGrpId(grp).setOverlayGrpId(overlay);
+        if (exiledFaceDown) o.setIsFacedown(true).addViewers(HUMAN_SEAT);
+        else if (c.isFaceDown()) o.setIsFacedown(true);
         // the client treats a two-faced object without othersideGrpId as "not double-faced": its transform hanger then reads "Can't Transform"
         // (Search for Azcanta, Delver), and it skips the other face's abilities. The other side of a transform / modal / flip card is its linked face.
         else if (c.isTransformable() || c.isModal() || c.isFlipCard()) {
@@ -1004,7 +1086,7 @@ public final class StateSync {
         // a scheme (Archenemy) in the command zone is drawn as an emblem of its own card row: an ongoing scheme stays, any other is gone once it resolves
         boolean scheme = c.getType().isScheme() || c.getType().isVanguard();      // Momir Basic's avatar the same
         if (c.isEmblem() || scheme) o.setType(GameObjectType.GameObjectType_Emblem).setObjectSourceGrpId(grp);
-        int title = db.titleId(grp);
+        int title = db.titleId(overlay);
         if (title != 0) o.setName(title);
         // the client builds a card's abilities (rules text, activation buttons, loyalty) only from uniqueAbilities
         Set<Integer> printed = new HashSet<>();
@@ -1026,6 +1108,10 @@ public final class StateSync {
             printed.add(id);
             o.addUniqueAbilities(com.wizards.mtga.gre.UniqueAbilityInfo.newBuilder().setId(uniqueAbilityId(iid, id)).setGrpId(id));
         }
+        if (mutated) {      // the merged cards' own abilities reach the client through the mutation children, not as granted keywords
+            for (Card m : c.getMergedCards()) for (CardDb.Ability a : db.abilities(m == c ? grp : grpIdOf(m))) printed.add(a.id());
+            if (overlay != grp) for (CardDb.Ability a : db.abilities(overlay)) printed.add(a.id());
+        }
         if (t == ZoneType.Battlefield) {      // keywords granted by effects (haste from Kiki-Jiki, flying from pumps...)
             for (forge.game.keyword.KeywordInterface ki : c.getKeywords()) {
                 String k = ki.getOriginal();
@@ -1045,37 +1131,69 @@ public final class StateSync {
             }
         }
         // a library top card that stays revealed is Public: the client's library holder keeps only Public cards face-up (Private ones flicker)
-        boolean priv = t == ZoneType.Hand || (t == ZoneType.Library && !keptRevealed(c));
+        boolean priv = t == ZoneType.Hand || (t == ZoneType.Library && !keptRevealed(c)) || exiledFaceDown;
         o.setVisibility(priv ? Visibility.Visibility_Private : Visibility.Visibility_Public);
         if (t == ZoneType.Hand) {
             o.addViewers(owner);
             if (owner != HUMAN_SEAT && ai.isControlled() && ai.getControllingPlayer() == human) o.addViewers(HUMAN_SEAT);
         } else if (t == ZoneType.Library) o.addViewers(HUMAN_SEAT);
-        if (!scheme) for (forge.card.CardType.CoreType ct : c.getType().getCoreTypes()) {
+        // a face-down card in exile is described by its face-up side (the face-down state is a blank card)
+        forge.card.CardTypeView shownType = exiledFaceDown ? c.getState(forge.card.CardStateName.Original).getType() : c.getType();
+        if (!scheme) for (forge.card.CardType.CoreType ct : shownType.getCoreTypes()) {
             CardType m = enumOrNull(CardType.class, "CardType_" + ct.name());
             if (m != null) o.addCardTypes(m);
         }
-        for (String st : c.getType().getSubtypes()) {
+        for (String st : shownType.getSubtypes()) {
             SubType m = subTypeOf(st);
             if (m != null) o.addSubtypes(m);
         }
-        for (forge.card.CardType.Supertype su : c.getType().getSupertypes()) {
+        for (forge.card.CardType.Supertype su : shownType.getSupertypes()) {
             SuperType m = enumOrNull(SuperType.class, "SuperType_" + su.name());
             if (m != null) o.addSuperTypes(m);
         }
-        forge.card.ColorSet cs = c.getColor();
+        forge.card.ColorSet cs = exiledFaceDown ? c.getState(forge.card.CardStateName.Original).getColor() : c.getColor();
         if (cs.hasWhite()) o.addColor(CardColor.CardColor_White);
         if (cs.hasBlue()) o.addColor(CardColor.CardColor_Blue);
         if (cs.hasBlack()) o.addColor(CardColor.CardColor_Black);
         if (cs.hasRed()) o.addColor(CardColor.CardColor_Red);
         if (cs.hasGreen()) o.addColor(CardColor.CardColor_Green);
-        if (c.isCreature()) {
+        if (exiledFaceDown) {
+            forge.game.card.CardState up = c.getState(forge.card.CardStateName.Original);
+            if (up.getType().isCreature()) {
+                o.setPower(Int32Value.newBuilder().setValue(up.getBasePower()));
+                o.setToughness(Int32Value.newBuilder().setValue(up.getBaseToughness()));
+            }
+        } else if (c.isCreature()) {
             o.setPower(Int32Value.newBuilder().setValue(c.getNetPower()));
             o.setToughness(Int32Value.newBuilder().setValue(c.getNetToughness()));
         }
         if (c.isPlaneswalker()) {      // off the battlefield it has no counters yet: show the printed starting loyalty (hand, library, stack...)
             int loy = t == ZoneType.Battlefield ? c.getCurrentLoyalty() : baseLoyalty(c);
             o.setLoyalty(UInt32Value.newBuilder().setValue(Math.max(0, loy)));
+        }
+        // counters on a card in exile: time counters of a suspended card (Ancestral Vision), on a foretold or plotted card the client draws them
+        // the same way as on the battlefield
+        if (t == ZoneType.Exile) {
+            // a suspended card: Arena draws it as a small card by its owner's avatar (SuspendLikeController, a "game effect" with the time
+            // counters) from a persistent SuspendLike annotation, affector = affected = the exiled card, abilityGrpid = its Suspend ability.
+            // The client copies the counters onto that card only for an ability whose base is Suspend (63), so a card whose own Suspend
+            // is not a printed Arena one (our generated rows) uses the bare keyword 63
+            if (c.hasSuspend()) {
+                int suspend = 63;
+                for (CardDb.Ability a : db.abilities(grp)) {
+                    if (a.id() < forge.mtga.CardDbBuilder.GRP_BASE && a.text() != null && a.text().startsWith("Suspend")) { suspend = a.id(); break; }
+                }
+                s.persistent.put("suspend:" + iid, AnnotationInfo.newBuilder().setAffectorId(iid).addAffectedIds(iid)
+                        .addType(AnnotationType.AnnotationType_SuspendLike).addDetails(intDetail("abilityGrpid", suspend)));
+            }
+            for (forge.game.card.CounterType ct : c.getCounters().elementSet()) {
+                int n = c.getCounters().count(ct), type = counterType(ct);
+                if (n <= 0 || type == 0) continue;
+                s.counters.computeIfAbsent(iid, k -> new LinkedHashMap<>()).merge(type, n, Integer::sum);
+                s.persistent.put("counter:" + iid + ":" + type, AnnotationInfo.newBuilder().setAffectorId(iid).addAffectedIds(iid)
+                        .addType(AnnotationType.AnnotationType_Counter)
+                        .addDetails(intDetail("count", n)).addDetails(intDetail("counter_type", type)));
+            }
         }
         if (t == ZoneType.Battlefield) {
             if (c.isCreature() || c.isPlaneswalker()) o.setDamage(c.getDamage());
@@ -1602,11 +1720,12 @@ public final class StateSync {
             // stack hints (Resolve/Countered) are only about leaving the stack; a stale one must not label a later
             // move of the same card (a ninjutsu return showed up as "Countered")
             if (("Resolve".equals(cat) || "Countered".equals(cat)) && ch.srcZone() != Z_STACK) cat = null;
-            if (cat == null) cat = categoryOf(ch.srcZone(), ch.dstZone(), now);
+            int src = ch.srcZone(), dst = ch.dstZone();
+            if (cat == null) cat = categoryOf(src, dst, now);
             if ("Destroy".equals(cat) && damagedCards.contains(ch.card().getId())) cat = ch.card().isPlaneswalker() ? "ZeroLoyalty" : "Damage";
             int affector = now == null ? 0 : now.getControllerSeatId();
             out.add(ann(AnnotationType.AnnotationType_ZoneTransfer, affector, ch.newId())
-                    .addDetails(intDetail("zone_src", ch.srcZone())).addDetails(intDetail("zone_dest", ch.dstZone()))
+                    .addDetails(intDetail("zone_src", src)).addDetails(intDetail("zone_dest", dst))
                     .addDetails(KeyValuePairInfo.newBuilder().setKey("category").setType(KeyValuePairValueType.KeyValuePairValueType_string).addValueString(cat))
                     .build());
         }

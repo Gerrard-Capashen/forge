@@ -25,6 +25,7 @@ import forge.game.card.CardCollectionView;
 import forge.game.event.GameEvent;
 import forge.game.phase.PhaseType;
 import forge.game.player.Player;
+import forge.game.spellability.SpellAbilityStackInstance;
 import forge.game.player.PlayerCollection;
 import forge.game.ability.AbilityUtils;
 import forge.game.spellability.AbilitySub;
@@ -935,9 +936,9 @@ public final class ForgeBackend implements GameBackend {
     }
 
     /** Rig helper: a fresh copy of a card by name straight into a zone (planeswalkers get the given loyalty), not taken from the deck. */
-    private void rigAdd(Player p, String name, ZoneType zone, int loyalty) {
+    private Card rigAdd(Player p, String name, ZoneType zone, int loyalty) {
         forge.item.PaperCard pc = forge.StaticData.instance().getCommonCards().getUniqueByName(name);
-        if (pc == null) { System.out.println("[mtga] rig: no card " + name); return; }
+        if (pc == null) { System.out.println("[mtga] rig: no card " + name); return null; }
         Card c = Card.fromPaperCard(pc, p);
         c.setGameTimestamp(game.getNextTimestamp());
         if (zone == ZoneType.Battlefield) {
@@ -952,6 +953,7 @@ public final class ForgeBackend implements GameBackend {
             p.getZone(zone).add(c);
         }
         System.out.println("[mtga] rig: " + name + " instance " + iid(c));
+        return c;
     }
 
     /** Test aid (-Dmtga.rig=...): deterministic opening setups for the scripted regression recipes. */
@@ -1233,6 +1235,71 @@ public final class ForgeBackend implements GameBackend {
                 }
                 System.out.println("[mtga] rig: Xantcha controlled by " + c.getController() + ", owned by " + c.getOwner());
             }
+            return;
+        }
+        if ("rollick".equals(rig)) {      // Deadly Rollick ("if you control a commander, you may cast this spell without paying its mana cost") with 4 Swamps
+                                          // untapped and a commander (Isamaru) in play: both casts must be offered, the free one too. The AI has creatures to exile
+            for (int i = 0; i < 4; i++) rigAdd(p, "Swamp", ZoneType.Battlefield, 0);
+            Card cmdr = rigAdd(p, "Isamaru, Hound of Konda", ZoneType.Battlefield, 0);
+            if (cmdr != null) cmdr.setCommander(true);
+            for (int i = 0; i < 2; i++) rigAdd(p, "Deadly Rollick", ZoneType.Hand, 0);
+            rigAdd(opponent, "Grizzly Bears", ZoneType.Battlefield, 0);
+            rigAdd(opponent, "Hill Giant", ZoneType.Battlefield, 0);
+            return;
+        }
+        if ("mutate".equals(rig)) {      // Parcelbeast and Gemrazer (mutate) + 3 Forests and 3 Islands, Grizzly Bears to mutate onto: the over/under choice
+                                         // and the merged card's text (all abilities, the names of the cards under it). The AI has an artifact for Gemrazer
+            for (int i = 0; i < 3; i++) { rigAdd(p, "Forest", ZoneType.Battlefield, 0); rigAdd(p, "Island", ZoneType.Battlefield, 0); }
+            rigAdd(p, "Grizzly Bears", ZoneType.Battlefield, 0);
+            rigAdd(p, "Parcelbeast", ZoneType.Hand, 0);
+            rigAdd(p, "Gemrazer", ZoneType.Hand, 0);
+            rigAdd(opponent, "Ornithopter", ZoneType.Battlefield, 0);
+            return;
+        }
+        if ("foretell".equals(rig)) {      // Saw It Coming, Doomskar and Behold the Multiverse (foretell, {2}) + 3 Plains and 3 Islands: a foretold card must stay
+                                           // visible to me (face down for the opponent), shown as foretold, and castable for its foretell cost on a later turn
+            for (int i = 0; i < 3; i++) { rigAdd(p, "Plains", ZoneType.Battlefield, 0); rigAdd(p, "Island", ZoneType.Battlefield, 0); }
+            for (String n : List.of("Saw It Coming", "Doomskar", "Behold the Multiverse")) rigAdd(p, n, ZoneType.Hand, 0);
+            rigAdd(opponent, "Grizzly Bears", ZoneType.Battlefield, 0);
+            return;
+        }
+        if ("suspend".equals(rig)) {      // Ancestral Vision (suspend 4) and Rift Bolt (suspend 1) + 2 Islands and a Mountain: the time counters must show on the
+                                          // suspended cards in exile and count down at each upkeep
+            for (int i = 0; i < 2; i++) rigAdd(p, "Island", ZoneType.Battlefield, 0);
+            rigAdd(p, "Mountain", ZoneType.Battlefield, 0);
+            rigAdd(p, "Ancestral Vision", ZoneType.Hand, 0);
+            rigAdd(p, "Rift Bolt", ZoneType.Hand, 0);
+            return;
+        }
+        if ("snapback".equals(rig)) {      // Snapcaster Mage in hand + 3 Islands and a Mountain, Lightning Bolt and Rift Bolt in the graveyard: the card given
+                                           // flashback until end of turn is kept by the hand while it lasts, then goes back to the graveyard pile
+            for (int i = 0; i < 3; i++) rigAdd(p, "Island", ZoneType.Battlefield, 0);
+            rigAdd(p, "Mountain", ZoneType.Battlefield, 0);
+            rigAdd(p, "Snapcaster Mage", ZoneType.Hand, 0);
+            rigAdd(p, "Lightning Bolt", ZoneType.Graveyard, 0);
+            rigAdd(p, "Rift Bolt", ZoneType.Graveyard, 0);
+            return;
+        }
+        if ("anor".equals(rig)) {      // Flame of Anor (choose one; two with a Wizard) + 3 Mountains and 3 Islands and Snapcaster Mage (a Wizard): every mode must be
+                                       // offered, the AI has an artifact (Ornithopter) and a creature (Grizzly Bears)
+            for (int i = 0; i < 3; i++) { rigAdd(p, "Mountain", ZoneType.Battlefield, 0); rigAdd(p, "Island", ZoneType.Battlefield, 0); }
+            rigAdd(p, "Snapcaster Mage", ZoneType.Battlefield, 0);
+            for (int i = 0; i < 2; i++) rigAdd(p, "Flame of Anor", ZoneType.Hand, 0);
+            rigAdd(opponent, "Ornithopter", ZoneType.Battlefield, 0);
+            rigAdd(opponent, "Grizzly Bears", ZoneType.Battlefield, 0);
+            return;
+        }
+        if ("telepathy".equals(rig)) {      // Telepathy (opponents play with their hands revealed) + an Island; the AI holds Hill Giant and Lightning Bolt besides its lands
+            rigAdd(p, "Island", ZoneType.Battlefield, 0);
+            rigAdd(p, "Telepathy", ZoneType.Hand, 0);
+            rigAdd(opponent, "Hill Giant", ZoneType.Hand, 0);
+            rigAdd(opponent, "Lightning Bolt", ZoneType.Hand, 0);
+            return;
+        }
+        if ("trigorder".equals(rig)) {      // Biogenic Ooze and Alert Heedbonder (both "at the beginning of your end step") in play: the player orders the two triggers
+            rigAdd(p, "Forest", ZoneType.Battlefield, 0);
+            rigAdd(p, "Biogenic Ooze", ZoneType.Battlefield, 0);
+            rigAdd(p, "Alert Heedbonder", ZoneType.Battlefield, 0);
             return;
         }
         if ("theend".equals(rig)) {      // The End (exile target creature; search its controller's graveyard, hand and library for cards with that name) +
@@ -1694,6 +1761,33 @@ public final class ForgeBackend implements GameBackend {
      * OptionalActionMessage tagged with CardMechanicType_Explore whose recipient is the revealed card (shown to the human
      * while asking); "Yes" = graveyard. Prompt 115 "Select whether to place {CardId} into your graveyard or back on top...".
      */
+    /**
+     * Mutate resolving: over or under the target? Arena's mutate browser (OptionalActionWorkflow_Mutate: the two cards, "Over" = yes,
+     * "Under" = no) is an OptionalActionMessage with the Mutate mechanic, the mutating spell as source and both cards as recipients.
+     * Before, Forge's "choose the creature to be on top" went out as a plain "Choose a card". Null if the client cancelled.
+     */
+    Boolean askMutate(Card mutating, Card target) {
+        GREToClientMessage.Builder req = req(GREMessageType.GREMessageType_OptionalActionMessage);
+        com.wizards.mtga.gre.OptionalActionMessage.Builder oa = req.getOptionalActionMessageBuilder()
+                .addOptionalActionTypes(com.wizards.mtga.gre.CardMechanicType.CardMechanicType_Mutate)
+                .setSourceId(iid(mutating)).addRecipientIds(iid(mutating)).addRecipientIds(iid(target));
+        oa.getPromptBuilder().setPromptId(PROMPT_MUTATE);
+        req.getPromptBuilder().setPromptId(PROMPT_MUTATE);
+        System.out.println("[mtga] asking mutate: " + mutating + " over or under " + target);
+        MUTATE_ASKED.incrementAndGet();
+        sendRequest(req);
+        ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_OptionalActionResp, ClientMessageType.ClientMessageType_CancelActionReq));
+        if (r.getType() != ClientMessageType.ClientMessageType_OptionalActionResp) return null;
+        boolean over = r.getOptionalResp().getResponse() == com.wizards.mtga.gre.OptionResponse.OptionResponse_Allow_Yes;
+        System.out.println("[mtga] mutate answer: " + (over ? "over" : "under"));
+        return over;
+    }
+
+    private static final int PROMPT_MUTATE = 143;      // "Select whether to mutate this card under or over the targeted creature..."
+
+    /** Times the mutate over/under question was asked (SelfPlay asserts it for the mutate rig). */
+    public static final java.util.concurrent.atomic.AtomicInteger MUTATE_ASKED = new java.util.concurrent.atomic.AtomicInteger();
+
     boolean askExplore(Card explorer, Card revealed) {
         sync.reveal(List.of(revealed));     // sendRequest's diff shows the card to the human
         try {
@@ -2324,11 +2418,81 @@ public final class ForgeBackend implements GameBackend {
         return out;
     }
 
+    /**
+     * Simultaneous triggers of one player, already on the stack (top first): ask their order. Arena's trigger-order browser is a SelectNReq
+     * with OptionContext Stacking and context TriggeredAbility over the ability objects; the client answers with all of them, the one
+     * to resolve last first (OrderAsIndicated), or with UseArbitrary (its Auto Order Triggers setting), which keeps Forge's order.
+     */
+    void askTriggerOrder(List<SpellAbilityStackInstance> topFirst) {
+        batching = false;
+        sync.setDecisionPlayer(human);
+        sendDiff(false);
+        Map<Integer, SpellAbilityStackInstance> byId = new LinkedHashMap<>();
+        for (int i = topFirst.size() - 1; i >= 0; i--) {
+            int sid = sync.stackIid(topFirst.get(i));
+            if (sid == 0) return;
+            byId.put(sid, topFirst.get(i));
+        }
+        GREToClientMessage.Builder req = req(GREMessageType.GREMessageType_SelectNReq);
+        req.getSelectNReqBuilder().setMinSel(byId.size()).setMaxSel(byId.size())
+                .setContext(com.wizards.mtga.gre.SelectionContext.SelectionContext_TriggeredAbility)
+                .setOptionContext(com.wizards.mtga.gre.OptionContext.OptionContext_Stacking)
+                .setListType(com.wizards.mtga.gre.SelectionListType.SelectionListType_Static)
+                .setIdType(com.wizards.mtga.gre.IdType.IdType_InstanceId).addAllIds(byId.keySet());
+        req.getPromptBuilder().setPromptId(PROMPT_ORDER);
+        System.out.println("[mtga] asking trigger order " + byId.keySet());
+        TRIGGER_ORDER_ASKED.incrementAndGet();
+        sendRequest(req);
+        ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_SelectNResp, ClientMessageType.ClientMessageType_CancelActionReq));
+        decided();
+        if (r.getType() != ClientMessageType.ClientMessageType_SelectNResp
+                || r.getSelectNResp().getUseArbitrary() != com.wizards.mtga.gre.OrderingType.OrderingType_OrderAsIndicated) return;
+        List<SpellAbilityStackInstance> bottomToTop = new ArrayList<>();
+        for (int id : r.getSelectNResp().getIdsList()) {
+            SpellAbilityStackInstance si = byId.remove(id);
+            if (si != null) bottomToTop.add(si);
+        }
+        if (!byId.isEmpty()) return;      // not every trigger named: keep Forge's order
+        System.out.println("[mtga] trigger order (last to resolve first) " + r.getSelectNResp().getIdsList());
+        game.getStack().reorderTop(bottomToTop);
+    }
+
+    /** Times a trigger order was asked (SelfPlay asserts it for the trigorder rig). */
+    public static final java.util.concurrent.atomic.AtomicInteger TRIGGER_ORDER_ASKED = new java.util.concurrent.atomic.AtomicInteger();
+
     // ---- priority ----------------------------------------------------------------------------------------------
 
     private static Card topOfLibrary(Player p) {
         CardCollectionView lib = p.getCardsIn(ZoneType.Library);
         return lib.isEmpty() ? null : lib.get(0);
+    }
+
+    /** The printed ability behind a card's own alternative cost (a StaticAbility "Mode$ AlternativeCost"); never 0, so the cast keeps its own action key. */
+    private int altCostAbility(SpellAbility sa, Card host) {
+        for (forge.game.staticability.StaticAbility st : host.getStaticAbilities()) {
+            if (!st.checkMode(forge.game.staticability.StaticAbilityMode.AlternativeCost) || !st.hasParam("Description")) continue;
+            int id = abilities.abilityByText(grp(host), st.getParam("Description"), host);
+            if (id != 0) return id;
+        }
+        int id = abilities.abilityId(sa, grp(host));
+        return id;
+    }
+
+    /** Graveyard cards dropped from beside the hand once their permission ended (SelfPlay asserts it for the snapback rig). */
+    public static final java.util.concurrent.atomic.AtomicInteger GRAVEYARD_DROPPED = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Has this graveyard card any way to be cast or activated from there now or on a later turn (timing and mana aside)? */
+    private static boolean usableFromGraveyard(Card c, Player me) {
+        if (!c.mayPlay(me).isEmpty()) return true;
+        for (SpellAbility sa : c.getAllPossibleAbilities(me, false)) {
+            if (sa.isManaAbility()) continue;
+            forge.game.spellability.AlternativeCost alt = sa.getAlternativeCost();
+            if (alt == forge.game.spellability.AlternativeCost.Flashback || alt == forge.game.spellability.AlternativeCost.Escape
+                    || alt == forge.game.spellability.AlternativeCost.Disturb || alt == forge.game.spellability.AlternativeCost.Harmonize
+                    || alt == forge.game.spellability.AlternativeCost.Mayhem) return true;      // cast from the graveyard
+            if (sa.getRestrictions() != null && sa.getRestrictions().getZone() == ZoneType.Graveyard) return true;      // unearth, embalm, scavenge...
+        }
+        return false;
     }
 
     private static boolean anyPlayerMayActivate(Card c) {
@@ -2408,6 +2572,11 @@ public final class ForgeBackend implements GameBackend {
             int abilityGrp = 0;
             if (unlockDoor) {
                 abilityGrp = door == CardStateName.LeftSplit ? ROOM_UNLOCK_LEFT : ROOM_UNLOCK_RIGHT;      // the client builds its "Unlock <room>" confirm from these two ids
+            } else if (at == ActionType.ActionType_Cast && sa.isOptionalCostPaid(forge.game.spellability.OptionalCost.AltCost)) {
+                // "If you control a commander, you may cast this spell without paying its mana cost" (Deadly Rollick, Fierce Guardianship):
+                // a second cast of the same card, named by its printed static ability; with ability 0 it collided with the normal cast's key
+                // and was offered only when the normal cast could not be paid
+                abilityGrp = altCostAbility(sa, host);
             } else if (at == ActionType.ActionType_Activate || (at == ActionType.ActionType_Cast && sa.getAlternativeCost() != null)) {
                 abilityGrp = abilities.abilityId(sa, grp(host));
             } else if (companion) {
@@ -2434,6 +2603,7 @@ public final class ForgeBackend implements GameBackend {
             if (elsewhere) fromOtherZones.add(ab.build());
             if (!canAfford) continue;
             offered.put(key, sa);
+            if (Boolean.getBoolean("mtga.dumpactions")) System.out.println("[mtga] DUMPACTION " + host.getName() + " " + ab.build().toString().replace('\n', ' '));
             req.getActionsAvailableReqBuilder().addActions(ab);
         }
         // keep a card listed while it stays where it is (e.g. on an adventure during the opponent's turn, when timing hides it)
@@ -2443,8 +2613,24 @@ public final class ForgeBackend implements GameBackend {
             // a temporary permission (Ragavan: until end of turn) is gone with its effect; adventure / foretold cards stay castable
             if (c.isInZone(ZoneType.Sideboard)) return c.getMayPlay().isEmpty();      // Wish's permission ended (or was used)
             if (c.isInZone(ZoneType.Library)) return topOfLibrary(c.getOwner()) != c || c.mayPlay(me).isEmpty();      // no longer on top, or the effect ended
+            // a graveyard card stays while it can still be used from there (its own flashback, escape, unearth...); a granted one (Snapcaster
+            // Mage's flashback until end of turn) left the card listed by the hand for good once it expired
+            if (c.isInZone(ZoneType.Graveyard)) {
+                boolean gone = !usableFromGraveyard(c, me);
+                if (gone) GRAVEYARD_DROPPED.incrementAndGet();
+                return gone;
+            }
             return c.isInZone(ZoneType.Exile) && !c.isOnAdventure() && !c.isForetold() && c.getMayPlay().isEmpty();
         });
+        // a card foretold this turn cannot be cast yet, so Forge offers nothing for it and it sat in the exile pile until the next turn. Arena
+        // keeps a foretold card next to its owner's hand from the start (AltCardHolderCalculator: an exiled card with an action in the game
+        // state goes by the hand): list a cast for it there; it is in no request, so it cannot be chosen before Forge allows it
+        java.util.Set<Integer> listed = new java.util.HashSet<>();
+        for (Action a : fromOtherZones) listed.add(a.getInstanceId());
+        for (Card c : me.getCardsIn(ZoneType.Exile)) {
+            if (!c.isForetold() || c.getOwner() != me || listed.contains(iid(c))) continue;
+            fromOtherZones.add(Action.newBuilder().setActionType(ActionType.ActionType_Cast).setGrpId(grp(c)).setInstanceId(iid(c)).build());
+        }
         for (Action a : fromOtherZones) otherZoneActions.putIfAbsent(a.getInstanceId(), new ArrayList<>());
         for (Integer k : new ArrayList<>(otherZoneActions.keySet())) {
             List<Action> now = new ArrayList<>();
@@ -4306,6 +4492,20 @@ public final class ForgeBackend implements GameBackend {
 
         @Override
         public void orderAndPlaySimultaneousSa(List<SpellAbility> activePlayerSAs) {
+            java.util.Set<SpellAbilityStackInstance> before = new java.util.HashSet<>();
+            for (SpellAbilityStackInstance si : game.getStack()) before.add(si);
+            playSimultaneous(activePlayerSAs);
+            // the player orders their simultaneous triggers (Arena's "Order Triggered Abilities" browser; the client answers it itself
+            // while its Auto Order Triggers setting is on)
+            List<SpellAbilityStackInstance> added = new ArrayList<>();
+            for (SpellAbilityStackInstance si : game.getStack()) {
+                if (before.contains(si)) break;
+                added.add(si);
+            }
+            if (live() && added.size() > 1 && added.stream().allMatch(SpellAbilityStackInstance::isTrigger)) askTriggerOrder(added);
+        }
+
+        private void playSimultaneous(List<SpellAbility> activePlayerSAs) {
             for (SpellAbility sa : activePlayerSAs) {
                 // Modal triggers (Shambling Ghast): Forge's AI path picks the modes but never the targets of the chosen ones,
                 // so choose the modes here and let the player pick the targets below.
@@ -4712,6 +4912,17 @@ public final class ForgeBackend implements GameBackend {
                 return null;
             }
             if (!live() || optionList.isEmpty()) return super.chooseSingleEntityForEffect(optionList, delayedReveal, sa, title, isOptional, relatedPlayer, params);
+            // Mutate: which creature is on top, the mutating card or its target (Arena's over/under browser)
+            if (sa != null && sa.getApi() == forge.game.ability.ApiType.Mutate && optionList.size() == 2 && sa.getHostCard() != null && optionList.contains(sa.getHostCard())) {
+                Card host = sa.getHostCard();
+                Card other = null;
+                for (T t : optionList) if (t != host && t instanceof Card c) other = c;
+                Boolean over = other == null ? null : askMutate(host, other);
+                if (over != null) {
+                    @SuppressWarnings("unchecked") T t = (T) (over ? host : other);
+                    return t;
+                }
+            }
             // a forced choice of one (Equip resolving onto its only target) is not a question on Arena
             if (!isOptional && delayedReveal == null && optionList.size() == 1) return optionList.get(0);
             boolean allPlayers = true;

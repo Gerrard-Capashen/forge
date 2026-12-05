@@ -253,6 +253,39 @@ public final class SelfPlay {
                 System.out.println("  bo3pips rig: game infos of a later game carrying earlier results " + PIPS_LATER_GAME.get() + (ok ? "" : "  (WRONG)"));
                 if (!ok) failed++;
             }
+            if (rig.equals("mutate")) {      // the over/under question was asked, and the merged cards were published as mutation children
+                int asked = forge.mtga.forge.ForgeBackend.MUTATE_ASKED.get();
+                boolean ok = asked > 0 && MUTATION_CHILDREN.get() > 0;
+                System.out.println("  mutate rig: over/under asked " + asked + ", states with a mutation child " + MUTATION_CHILDREN.get() + (ok ? "" : "  (WRONG)"));
+                if (!ok) failed++;
+            }
+            if (rig.equals("snapback")) {      // the Bolt given flashback by Snapcaster Mage left the hand area once the flashback ended
+                int n = forge.mtga.forge.ForgeBackend.GRAVEYARD_DROPPED.get();
+                System.out.println("  snapback rig: graveyard cards dropped from beside the hand " + n + (n > 0 ? "" : "  (WRONG)"));
+                if (n == 0) failed++;
+            }
+            if (rig.equals("foretell")) {      // a foretold card of mine is shown to me as itself, marked face down (FaceDown annotation)
+                boolean ok = FORETOLD_SHOWN.get() > 0 && FORETOLD_BY_HAND.get() > 0;
+                System.out.println("  foretell rig: states showing my foretold card " + FORETOLD_SHOWN.get() + ", listing a cast for it " + FORETOLD_BY_HAND.get() + (ok ? "" : "  (WRONG)"));
+                if (!ok) failed++;
+            }
+            if (rig.equals("suspend")) {      // time counters on the suspended cards in exile
+                boolean ok = EXILE_COUNTERS.get() > 0 && SUSPEND_LIKE.get() > 0;
+                System.out.println("  suspend rig: states with counters on an exiled card " + EXILE_COUNTERS.get() + ", with a SuspendLike card " + SUSPEND_LIKE.get() + (ok ? "" : "  (WRONG)"));
+                if (!ok) failed++;
+            }
+            if (rig.equals("telepathy")) {      // with Telepathy in play the AI's hand is shown face-up
+                System.out.println("  telepathy rig: states showing a card of the AI's hand " + OPP_HAND_REVEALED.get() + (OPP_HAND_REVEALED.get() > 0 ? "" : "  (WRONG)"));
+                if (OPP_HAND_REVEALED.get() == 0) failed++;
+            }
+            if (rig.equals("rollick")) {      // Deadly Rollick offered both ways (paid and free) while the Swamps were untapped
+                System.out.println("  rollick rig: action lists offering both casts of a Deadly Rollick " + ROLLICK_BOTH.get() + (ROLLICK_BOTH.get() > 0 ? "" : "  (WRONG)"));
+                if (ROLLICK_BOTH.get() == 0) failed++;
+            }
+            if (rig.equals("trigorder")) {      // two "at the beginning of your end step" triggers: the player was asked their order
+                System.out.println("  trigorder rig: trigger orders asked " + TRIGGER_ORDERS.get() + (TRIGGER_ORDERS.get() > 0 ? "" : "  (WRONG)"));
+                if (TRIGGER_ORDERS.get() == 0) failed++;
+            }
             if (rig.equals("azcanta")) {      // Search for Azcanta (and its back, once flipped) carried othersideGrpId in the states
                 boolean ok = AZCANTA_OTHERSIDE.get() > 0;
                 System.out.println("  azcanta rig: states with an Azcanta object carrying othersideGrpId " + AZCANTA_OTHERSIDE.get() + (ok ? "" : "  (WRONG)"));
@@ -280,6 +313,7 @@ public final class SelfPlay {
         System.out.println("companion: states with the card in the sideboard zone " + COMPANION_SHOWN.get() + ", with the designation " + COMPANION_DESIGNATED.get() + ", special actions taken " + COMPANION_ACTIONS.get());
         System.out.println("face-down objects seen (object x state): " + FACEDOWN_SEEN.get());
         System.out.println("card names chosen: " + CARD_NAMES.get());
+        System.out.println("opponent hand cards shown face-up (revealed or Telepathy): " + OPP_HAND_REVEALED.get());
         System.out.println("card choices (card browser): " + CARD_CHOICES.get());
         System.out.println("Phyrexian pips answered: " + PHYREXIAN_LIFE.get() + " with life, " + PHYREXIAN_MANA.get() + " with mana");
         System.out.println(failed == 0 ? "SELFPLAY OK" : "SELFPLAY FAILED games=" + failed);
@@ -734,6 +768,10 @@ public final class SelfPlay {
     static final java.util.concurrent.atomic.AtomicInteger COVERUP_SHEOLDRED = new java.util.concurrent.atomic.AtomicInteger(), MDFC_PLAY_BACK = new java.util.concurrent.atomic.AtomicInteger(),
             MDFC_CAST_BACK = new java.util.concurrent.atomic.AtomicInteger(), PIPS_LATER_GAME = new java.util.concurrent.atomic.AtomicInteger(), PIPS_MAX = new java.util.concurrent.atomic.AtomicInteger();
     static final java.util.concurrent.atomic.AtomicInteger AZCANTA_OTHERSIDE = new java.util.concurrent.atomic.AtomicInteger();
+    static final java.util.concurrent.atomic.AtomicInteger TRIGGER_ORDERS = new java.util.concurrent.atomic.AtomicInteger(), ROLLICK_BOTH = new java.util.concurrent.atomic.AtomicInteger(), OPP_HAND_REVEALED = new java.util.concurrent.atomic.AtomicInteger(),
+            EXILE_COUNTERS = new java.util.concurrent.atomic.AtomicInteger(), FORETOLD_SHOWN = new java.util.concurrent.atomic.AtomicInteger(),
+            MUTATION_CHILDREN = new java.util.concurrent.atomic.AtomicInteger(),
+            SUSPEND_LIKE = new java.util.concurrent.atomic.AtomicInteger(), FORETOLD_BY_HAND = new java.util.concurrent.atomic.AtomicInteger();
     static final Set<Integer> ADDED_SEEN =Collections.synchronizedSet(new TreeSet<>());
     static final java.util.concurrent.atomic.AtomicInteger UNDER_SEEN = new java.util.concurrent.atomic.AtomicInteger();
     static final java.util.concurrent.atomic.AtomicInteger ATTACH_SEEN = new java.util.concurrent.atomic.AtomicInteger();
@@ -848,6 +886,20 @@ public final class SelfPlay {
         private static ClientToGREMessage.Builder msg(ClientMessageType t) { return ClientToGREMessage.newBuilder().setType(t); }
 
         private Action preferred(List<Action> acts) {
+            if ("mutate".equals(System.getProperty("mtga.rig"))) {      // rig mutate: cast the mutate cards for their mutate cost (no dice here: preferred() is asked twice per decision)
+                for (Action a : acts) {
+                    String n = String.valueOf(debugName(a.getInstanceId()));
+                    if (a.getActionType() == ActionType.ActionType_Cast && a.getAbilityGrpId() != 0 && (n.startsWith("Parcelbeast") || n.startsWith("Gemrazer"))) return a;
+                }
+            }
+            if ("rollick".equals(System.getProperty("mtga.rig"))) {      // rig rollick: a Deadly Rollick offered twice (paid, and free with a commander); take the free one
+                Map<Integer, Integer> casts = new HashMap<>();
+                for (Action a : acts) if (a.getActionType() == ActionType.ActionType_Cast && String.valueOf(debugName(a.getInstanceId())).startsWith("Deadly Rollick")) casts.merge(a.getInstanceId(), 1, Integer::sum);
+                if (casts.values().stream().anyMatch(n -> n >= 2)) {
+                    ROLLICK_BOTH.incrementAndGet();
+                    for (Action a : acts) if (casts.getOrDefault(a.getInstanceId(), 0) >= 2 && a.getAbilityGrpId() != 0 && a.getManaCostCount() == 0) return a;
+                }
+            }
             if ("mdfc".equals(System.getProperty("mtga.rig"))) {      // rig mdfc: the back faces are offered as PlayMDFC / CastMDFC; take one now and then
                 for (Action a : acts) {
                     if (a.getActionType() == ActionType.ActionType_PlayMDFC) MDFC_PLAY_BACK.incrementAndGet();
@@ -1015,7 +1067,7 @@ public final class SelfPlay {
                 case GREMessageType_MulliganReq -> {
                     requests++;
                     boolean mull = mulligans < 2 && rnd.nextInt(3) == 0 && !"sami".equals(System.getProperty("mtga.rig")) && !"mill".equals(System.getProperty("mtga.rig")) && !"room".equals(System.getProperty("mtga.rig")) && !"arrow".equals(System.getProperty("mtga.rig")) && !"phasing".equals(System.getProperty("mtga.rig")) && !"addcost".equals(System.getProperty("mtga.rig")) && !"sprawl".equals(System.getProperty("mtga.rig")) && !"reduce".equals(System.getProperty("mtga.rig")) && !"station".equals(System.getProperty("mtga.rig")) && !"reflect".equals(System.getProperty("mtga.rig"))
-                            && !java.util.Set.of("flail", "butcher", "gemstone", "wish", "xanathar", "coverup", "mdfc", "bo3pips", "xantcha", "chimes", "exert", "charm", "pandemonium", "minusx", "conjure", "xtargets", "theend").contains(String.valueOf(System.getProperty("mtga.rig")));      // a rig keeps its hand: a mulligan would shuffle the rigged cards away
+                            && !java.util.Set.of("flail", "butcher", "gemstone", "wish", "xanathar", "coverup", "mdfc", "bo3pips", "xantcha", "chimes", "exert", "charm", "pandemonium", "minusx", "conjure", "xtargets", "theend", "rollick", "mutate", "foretell", "suspend", "anor", "telepathy", "trigorder", "snapback").contains(String.valueOf(System.getProperty("mtga.rig")));      // a rig keeps its hand: a mulligan would shuffle the rigged cards away
                     if (mull) mulligans++;
                     // rigs (-Dmtga.rig) replace the opening hand on purpose
                     if (zone(32).getObjectInstanceIdsCount() != 7 && System.getProperty("mtga.rig") == null) problem("mulligan offered with hand of " + zone(32).getObjectInstanceIdsCount());
@@ -1226,6 +1278,17 @@ public final class SelfPlay {
                 case GREMessageType_SelectNReq -> {
                     requests++;
                     SelectNReq sn = g.getSelectNReq();
+                    if (sn.getOptionContext() == com.wizards.mtga.gre.OptionContext.OptionContext_Stacking) {      // order simultaneous triggers: all of them, shuffled
+                        if (!g.hasPrompt() || sn.getMinSel() != sn.getIdsCount()) problem("trigger order request without prompt / not all ids");
+                        for (int id : sn.getIdsList()) if (objs.get(id) == null || objs.get(id).getType() != GameObjectType.GameObjectType_Ability) problem("trigger order id is not an ability in state");
+                        TRIGGER_ORDERS.incrementAndGet();
+                        List<Integer> ids = new ArrayList<>(sn.getIdsList());
+                        Collections.shuffle(ids, rnd);
+                        ClientToGREMessage.Builder r = msg(ClientMessageType.ClientMessageType_SelectNResp);
+                        r.getSelectNRespBuilder().addAllIds(ids).setUseArbitrary(com.wizards.mtga.gre.OrderingType.OrderingType_OrderAsIndicated);
+                        reply(r);
+                        break;
+                    }
                     if (sn.getStaticList() == com.wizards.mtga.gre.StaticList.StaticList_CardNames) {      // "choose a card name": the answer is a title id
                         if (!g.hasPrompt() || sn.getMinSel() != 1) problem("card name request without prompt / one choice");
                         int tid = sn.getIdsCount() > 0 ? sn.getIds(rnd.nextInt(sn.getIdsCount())) : TITLE_DB.titleId(TITLE_DB.grpId("Lightning Bolt"));
@@ -1541,6 +1604,12 @@ public final class SelfPlay {
             }
             for (int id : gs.getDiffDeletedInstanceIdsList()) objs.remove(id);
             for (AnnotationInfo a : gs.getPersistentAnnotationsList()) persistent.put(a.getId(), a);
+            if ("foretell".equals(System.getProperty("mtga.rig"))) {      // a foretold card listed with a cast in the state (the client keeps it by the hand)
+                for (com.wizards.mtga.gre.ActionInfo ai : gs.getActionsList()) {
+                    GameObjectInfo o = objs.get(ai.getAction().getInstanceId());
+                    if (o != null && o.getZoneId() == 29 && o.getIsFacedown()) FORETOLD_BY_HAND.incrementAndGet();
+                }
+            }
             if ("room".equals(System.getProperty("mtga.rig"))) {
                 for (AnnotationInfo a : gs.getPersistentAnnotationsList()) if (a.getType(0) == AnnotationType.AnnotationType_Designation) System.out.println("[selfplay] room: designation " + a.getDetails(0).getValueInt32List() + " on " + a.getAffectedIdsList() + " (gs " + gs.getGameStateId() + ")");
                 for (int id : gs.getDiffDeletedPersistentAnnotationIdsList()) { AnnotationInfo old = persistent.get(id); if (old != null && old.getType(0) == AnnotationType.AnnotationType_Designation) System.out.println("[selfplay] room: designation removed " + id); }
@@ -1586,7 +1655,11 @@ public final class SelfPlay {
                 }
             }
             for (GameObjectInfo o : objs.values()) {
-                if (o.getType() == GameObjectType.GameObjectType_RevealedCard) revealedGrp.add(o.getGrpId());
+                if (o.getType() == GameObjectType.GameObjectType_RevealedCard) {
+                    revealedGrp.add(o.getGrpId());
+                    if (o.getZoneId() == 42) OPP_HAND_REVEALED.incrementAndGet();      // a card of the opponent's hand shown face-up
+                }
+                else if (o.getZoneId() == 28 && !seen.containsKey(o.getInstanceId())) MUTATION_CHILDREN.incrementAndGet();      // a mutated permanent's other cards: battlefield objects the zone does not list, tied to it by a LayeredEffect
                 else if (!seen.containsKey(o.getInstanceId())) problem("object not listed by any zone (" + o.getType() + ")");
                 if (o.getVisibility() != Visibility.Visibility_Hidden && o.getGrpId() == 0) problem("visible object without grpId: " + debugName(o.getInstanceId()));
                 if (o.getIsFacedown()) FACEDOWN_SEEN.incrementAndGet();
@@ -1618,6 +1691,17 @@ public final class SelfPlay {
                     sprawlColorLinked = true;      // rig sprawl: the chosen color is shown on the Aura
                 }
                 if (p.getType(0) == AnnotationType.AnnotationType_Counter && p.getAffectedIdsList().stream().anyMatch(id -> String.valueOf(debugName(id)).contains("Kill-Ship"))) stationCounters = true;      // rig station
+                if (p.getType(0) == AnnotationType.AnnotationType_Counter && p.getAffectedIdsList().stream().anyMatch(id -> objs.get(id) != null && objs.get(id).getZoneId() == 29)) EXILE_COUNTERS.incrementAndGet();
+                if (p.getType(0) == AnnotationType.AnnotationType_SuspendLike) {      // rig suspend: the suspended card's mini card by the avatar
+                    if (p.getAffectorId() != p.getAffectedIds(0) || !objs.containsKey(p.getAffectorId())) problem("SuspendLike not on one exiled card");
+                    else SUSPEND_LIKE.incrementAndGet();
+                }      // rig suspend: time counters in exile
+                if (p.getType(0) == AnnotationType.AnnotationType_FaceDown) {      // rig foretell: the owner sees a foretold card as itself
+                    for (int id : p.getAffectedIdsList()) {
+                        GameObjectInfo o = objs.get(id);
+                        if (o != null && o.getZoneId() == 29 && o.getVisibility() != Visibility.Visibility_Hidden && o.getOwnerSeatId() == 1 && !"Face-Down Creature".equals(TITLE_DB.name(o.getGrpId()))) FORETOLD_SHOWN.incrementAndGet();
+                    }
+                }
                 if (p.getType(0) == AnnotationType.AnnotationType_Attachment) {      // equipment / aura -> the permanent it is attached to, both on the battlefield
                     ATTACH_SEEN.incrementAndGet();
                     for (int id : List.of(p.getAffectorId(), p.getAffectedIds(0))) {

@@ -313,6 +313,20 @@ public final class ForgeMtgaMain {
             red.clear();
             red.put("Mountain", 40);
         }
+        if (java.util.Set.of("rollick", "mutate", "foretell", "suspend", "anor", "telepathy", "trigorder", "snapback").contains(String.valueOf(rig))) {      // test rigs for the 2026-11-27 reports:
+            // Deadly Rollick free with mana open, mutate, foretold and suspended cards in exile, Flame of Anor's modes, Telepathy, trigger order; a passive opponent
+            green.clear();
+            green.put(switch (rig) {
+                case "rollick" -> "Swamp";
+                case "mutate", "trigorder" -> "Forest";
+                case "foretell" -> "Plains";
+                case "snapback" -> "Island";
+                case "anor" -> "Mountain";
+                default -> "Island";
+            }, 40);
+            red.clear();
+            red.put("Mountain", 40);
+        }
         if ("cam".equals(rig)) {      // test rig: Sewer-veillance Cam (tap or untap target creature) vs a passive opponent
             green.clear();
             green.put("Island", 40);
