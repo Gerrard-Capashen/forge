@@ -117,6 +117,7 @@ public final class SelfPlay {
                 backend = new ForgeBackend(db, d0, d1);
             }
             fc.backend = backend;
+            GAME_INDEX = g;
             ClientToGREMessage.Builder connect = ClientToGREMessage.newBuilder().setType(ClientMessageType.ClientMessageType_ConnectReq);
             connect.getConnectReqBuilder().getDefaultSettingsBuilder();
             // -Dselfplay.fullcontrol=true: the client's Full Control toggle -> manual mana payment (PayCostsReq)
@@ -277,6 +278,29 @@ public final class SelfPlay {
             if (rig.equals("telepathy")) {      // with Telepathy in play the AI's hand is shown face-up
                 System.out.println("  telepathy rig: states showing a card of the AI's hand " + OPP_HAND_REVEALED.get() + (OPP_HAND_REVEALED.get() > 0 ? "" : "  (WRONG)"));
                 if (OPP_HAND_REVEALED.get() == 0) failed++;
+            }
+            if (rig.equals("unlesssac")) {      // Rottenmouth Viper's / Way of the Deathbringer's sacrifice: the player picked the permanent
+                int n = forge.mtga.forge.ForgeBackend.UNLESS_COST_CHOSEN.get();
+                System.out.println("  unlesssac rig: unless-costs paid with a chosen permanent " + n + (n > 0 ? "" : "  (WRONG)"));
+                if (n == 0) failed++;
+            }
+            if (rig.equals("tablet") && g % 2 == 1) {      // after an even and an odd game (the counts add up): the milled land offered as a play from the graveyard, the milled Bolt as a cast, then dropped from beside the hand
+                int dropped = forge.mtga.forge.ForgeBackend.GRAVEYARD_DROPPED.get(), spent = forge.mtga.forge.ForgeBackend.LAND_LISTED_UNPLAYABLE.get();
+                boolean ok = GY_LAND_PLAY.get() > 0 && GY_SPELL_CAST.get() > 0 && dropped > 0 && spent > 0;
+                System.out.println("  tablet rig: land plays from the graveyard listed " + GY_LAND_PLAY.get() + " (" + spent + " with the land drop spent), casts " + GY_SPELL_CAST.get()
+                        + ", dropped once expired " + dropped + (ok ? "" : "  (WRONG)"));
+                if (!ok) failed++;
+            }
+            if (rig.equals("duress")) {      // Duress showed the hand; nothing drawn later was shown
+                boolean ok = KNOWN_HAND_MAX.get() > 0 && KNOWN_HAND_GREW.get() == 0;
+                System.out.println("  duress rig: most known cards of the AI's hand " + KNOWN_HAND_MAX.get() + ", states where that grew again " + KNOWN_HAND_GREW.get() + (ok ? "" : "  (WRONG)"));
+                if (!ok) failed++;
+            }
+            if (rig.equals("dmgassign")) {      // the double-blocked Unicorn's damage divided by the player
+                int asked = forge.mtga.forge.ForgeBackend.DAMAGE_ASSIGN_ASKED.get(), applied = forge.mtga.forge.ForgeBackend.DAMAGE_ASSIGN_APPLIED.get();
+                boolean ok = asked > 0 && applied > 0 && DAMAGE_ASSIGNS.get() > 0;
+                System.out.println("  dmgassign rig: damage assignments asked " + asked + ", answered " + DAMAGE_ASSIGNS.get() + ", applied " + applied + (ok ? "" : "  (WRONG)"));
+                if (!ok) failed++;
             }
             if (rig.equals("rollick")) {      // Deadly Rollick offered both ways (paid and free) while the Swamps were untapped
                 System.out.println("  rollick rig: action lists offering both casts of a Deadly Rollick " + ROLLICK_BOTH.get() + (ROLLICK_BOTH.get() > 0 ? "" : "  (WRONG)"));
@@ -772,6 +796,12 @@ public final class SelfPlay {
             EXILE_COUNTERS = new java.util.concurrent.atomic.AtomicInteger(), FORETOLD_SHOWN = new java.util.concurrent.atomic.AtomicInteger(),
             MUTATION_CHILDREN = new java.util.concurrent.atomic.AtomicInteger(),
             SUSPEND_LIKE = new java.util.concurrent.atomic.AtomicInteger(), FORETOLD_BY_HAND = new java.util.concurrent.atomic.AtomicInteger();
+    // 2026-12-05 rigs: a land / spell offered from my graveyard (Tablet of Discovery), the most known cards of the AI's hand and states where that grew again
+    // after a Duress (a later draw shown), damage assignments answered
+    static volatile int GAME_INDEX;
+    static final java.util.concurrent.atomic.AtomicInteger GY_LAND_PLAY = new java.util.concurrent.atomic.AtomicInteger(), GY_SPELL_CAST = new java.util.concurrent.atomic.AtomicInteger(),
+            KNOWN_HAND_MAX = new java.util.concurrent.atomic.AtomicInteger(), KNOWN_HAND_GREW = new java.util.concurrent.atomic.AtomicInteger(),
+            DAMAGE_ASSIGNS = new java.util.concurrent.atomic.AtomicInteger();
     static final Set<Integer> ADDED_SEEN =Collections.synchronizedSet(new TreeSet<>());
     static final java.util.concurrent.atomic.AtomicInteger UNDER_SEEN = new java.util.concurrent.atomic.AtomicInteger();
     static final java.util.concurrent.atomic.AtomicInteger ATTACH_SEEN = new java.util.concurrent.atomic.AtomicInteger();
@@ -1067,7 +1097,7 @@ public final class SelfPlay {
                 case GREMessageType_MulliganReq -> {
                     requests++;
                     boolean mull = mulligans < 2 && rnd.nextInt(3) == 0 && !"sami".equals(System.getProperty("mtga.rig")) && !"mill".equals(System.getProperty("mtga.rig")) && !"room".equals(System.getProperty("mtga.rig")) && !"arrow".equals(System.getProperty("mtga.rig")) && !"phasing".equals(System.getProperty("mtga.rig")) && !"addcost".equals(System.getProperty("mtga.rig")) && !"sprawl".equals(System.getProperty("mtga.rig")) && !"reduce".equals(System.getProperty("mtga.rig")) && !"station".equals(System.getProperty("mtga.rig")) && !"reflect".equals(System.getProperty("mtga.rig"))
-                            && !java.util.Set.of("flail", "butcher", "gemstone", "wish", "xanathar", "coverup", "mdfc", "bo3pips", "xantcha", "chimes", "exert", "charm", "pandemonium", "minusx", "conjure", "xtargets", "theend", "rollick", "mutate", "foretell", "suspend", "anor", "telepathy", "trigorder", "snapback").contains(String.valueOf(System.getProperty("mtga.rig")));      // a rig keeps its hand: a mulligan would shuffle the rigged cards away
+                            && !java.util.Set.of("flail", "butcher", "gemstone", "wish", "xanathar", "coverup", "mdfc", "bo3pips", "xantcha", "chimes", "exert", "charm", "pandemonium", "minusx", "conjure", "xtargets", "theend", "rollick", "mutate", "foretell", "suspend", "anor", "telepathy", "trigorder", "snapback", "unlesssac", "tablet", "duress", "dmgassign").contains(String.valueOf(System.getProperty("mtga.rig")));      // a rig keeps its hand: a mulligan would shuffle the rigged cards away
                     if (mull) mulligans++;
                     // rigs (-Dmtga.rig) replace the opening hand on purpose
                     if (zone(32).getObjectInstanceIdsCount() != 7 && System.getProperty("mtga.rig") == null) problem("mulligan offered with hand of " + zone(32).getObjectInstanceIdsCount());
@@ -1085,6 +1115,29 @@ public final class SelfPlay {
                     List<Action> acts = new ArrayList<>(g.getActionsAvailableReq().getActionsList());
                     for (Action a : acts) {
                         if (a.getActionType() != ActionType.ActionType_Pass && !objs.containsKey(a.getInstanceId())) problem("action on unknown object " + a.getActionType() + (Boolean.getBoolean("selfplay.verbose") ? " #" + a.getInstanceId() + " " + debugName(a.getInstanceId()) : ""));
+                    }
+                    if ("tablet".equals(System.getProperty("mtga.rig"))) {      // the milled Bolt is offered but never cast: its permission must run out and drop it
+                        for (Action a : acts) countGraveyardAction(a);
+                        acts.removeIf(a -> a.getActionType() == ActionType.ActionType_Cast && objs.get(a.getInstanceId()) != null && objs.get(a.getInstanceId()).getZoneId() == 33);
+                        // even games: no land from the hand (a milled Mountain is the land drop); odd games: a land from the hand first (the milled one
+                        // waits by the hand with the land drop spent)
+                        java.util.function.Predicate<Action> handLand = a -> a.getActionType() == ActionType.ActionType_Play && objs.get(a.getInstanceId()) != null && objs.get(a.getInstanceId()).getZoneId() == 32;
+                        Action land = acts.stream().filter(handLand).findFirst().orElse(null);
+                        if (GAME_INDEX % 2 == 1 && land != null) {
+                            ClientToGREMessage.Builder rr = msg(ClientMessageType.ClientMessageType_PerformActionResp);
+                            rr.getPerformActionRespBuilder().addActions(land);
+                            reply(rr);
+                            break;
+                        }
+                        if (GAME_INDEX % 2 == 0) acts.removeIf(handLand);
+                        Action tablet = acts.stream().filter(a -> a.getActionType() == ActionType.ActionType_Cast && String.valueOf(debugName(a.getInstanceId())).contains("Tablet")).findFirst().orElse(null);
+                        Action milled = acts.stream().filter(a -> a.getActionType() == ActionType.ActionType_Play && objs.get(a.getInstanceId()) != null && objs.get(a.getInstanceId()).getZoneId() == 33).findFirst().orElse(null);
+                        if (tablet != null || milled != null) {      // cast the Tablets, play the milled Mountain
+                            ClientToGREMessage.Builder rr = msg(ClientMessageType.ClientMessageType_PerformActionResp);
+                            rr.getPerformActionRespBuilder().addActions(withChosenColor(milled != null ? milled : tablet));
+                            reply(rr);
+                            break;
+                        }
                     }
                     if ("sami".equals(System.getProperty("mtga.rig"))) {      // rig sami: Wurmcoil Engine {6} must be offered at {3} (Sami + 3 Ornithopters, 3 Plains) and its cost shown reduced
                         for (Action a : acts) {
@@ -1448,7 +1501,7 @@ public final class SelfPlay {
                     if (attackPlan == null) {      // new declaration: all-attack, none, or click attackers one by one (deltas)
                         attackPlan = new ArrayDeque<>();
                         expectedAttackers.clear();
-                        int mode = rnd.nextInt(3);
+                        int mode = "dmgassign".equals(System.getProperty("mtga.rig")) ? 0 : rnd.nextInt(3);      // dmgassign: the Unicorn always attacks
                         if (mode == 0) {      // "All Attack" only selects; the echo must show everyone, then we submit
                             for (Attacker a : dr.getAttackersList()) expectedAttackers.add(a.getAttackerInstanceId());
                             ClientToGREMessage.Builder r = msg(ClientMessageType.ClientMessageType_DeclareAttackersResp);
@@ -1492,6 +1545,31 @@ public final class SelfPlay {
                     } else if (sr.getIsOptional()) {
                         reply(msg(ClientMessageType.ClientMessageType_CancelActionReq));
                     } else problem("mandatory SelectReplacementReq without replacements");
+                }
+                case GREMessageType_AssignDamageReq -> {      // divide a creature's combat damage: random amounts on the blockers (lethal to each first when the
+                                                               // attacked player is listed: trample), the rest on the last one listed
+                    requests++;
+                    ClientToGREMessage.Builder r = msg(ClientMessageType.ClientMessageType_AssignDamageResp);
+                    for (com.wizards.mtga.gre.DamageAssigner da : g.getAssignDamageReq().getDamageAssignersList()) {
+                        if (!objs.containsKey(da.getInstanceId())) problem("damage assigner the client has no view for");
+                        List<com.wizards.mtga.gre.DamageAssignment> as = da.getAssignmentsList();
+                        if (as.size() < 2 && as.stream().noneMatch(x -> players.containsKey(x.getInstanceId()))) problem("damage assignment with a single recipient");
+                        boolean quarry = as.stream().anyMatch(x -> !objs.containsKey(x.getInstanceId()) || objs.get(x.getInstanceId()).getZoneId() != 28);
+                        int left = da.getTotalDamage();
+                        int[] amounts = new int[as.size()];
+                        for (int i = 0; i < as.size() && left > 0; i++) {
+                            int n = quarry ? Math.min(left, as.get(i).getMinDamage()) : rnd.nextInt(left + 1);
+                            amounts[i] = n;
+                            left -= n;
+                        }
+                        amounts[as.size() - 1] += left;
+                        com.wizards.mtga.gre.DamageAssigner.Builder out = da.toBuilder().clearAssignments();
+                        for (int i = 0; i < as.size(); i++) out.addAssignments(as.get(i).toBuilder().setAssignedDamage(amounts[i]));
+                        System.out.println("[selfplay] damage assignment for " + debugName(da.getInstanceId()) + " (" + da.getTotalDamage() + "): " + java.util.Arrays.toString(amounts));
+                        r.getAssignDamageRespBuilder().addAssigners(out);
+                    }
+                    DAMAGE_ASSIGNS.incrementAndGet();
+                    reply(r);
                 }
                 case GREMessageType_DeclareBlockersReq -> {
                     requests++;
@@ -1566,6 +1644,16 @@ public final class SelfPlay {
             libSeen.clear();
         }
 
+        private int duressPrev;
+        private final int[] duressLogged = {-1, -1};
+
+        private void countGraveyardAction(Action a) {
+            GameObjectInfo o = objs.get(a.getInstanceId());
+            if (o == null || o.getZoneId() != 33) return;
+            if (a.getActionType() == ActionType.ActionType_Play) GY_LAND_PLAY.incrementAndGet();
+            if (a.getActionType() == ActionType.ActionType_Cast) GY_SPELL_CAST.incrementAndGet();
+        }
+
         private void state(GameStateMessage gs) {
             states++;
             Map<Integer, GameObjectInfo> oldObjs = new HashMap<>(objs);
@@ -1604,6 +1692,39 @@ public final class SelfPlay {
             }
             for (int id : gs.getDiffDeletedInstanceIdsList()) objs.remove(id);
             for (AnnotationInfo a : gs.getPersistentAnnotationsList()) persistent.put(a.getId(), a);
+            if ("tablet".equals(System.getProperty("mtga.rig"))) {      // a milled card listed with an action in the state: the client keeps it by the hand
+                for (com.wizards.mtga.gre.ActionInfo ai : gs.getActionsList()) countGraveyardAction(ai.getAction());
+            }
+            if ("duress".equals(System.getProperty("mtga.rig"))) {      // known cards of the AI's hand (RevealedCard objects in its hand zone): one Duress, so the count
+                                                                         // only goes down after it (cards leave); a rise means a card drawn later was shown
+                int known = 0;
+                for (GameObjectInfo o : objs.values()) if (o.getType() == GameObjectType.GameObjectType_RevealedCard && o.getZoneId() == 42) known++;
+                int prev = KNOWN_HAND_MAX.get();
+                if (duressPrev > 0 && known > duressPrev) {
+                    KNOWN_HAND_GREW.incrementAndGet();
+                    problem("duress rig: known cards of the AI's hand went from " + duressPrev + " to " + known);
+                }
+                if (known > prev) KNOWN_HAND_MAX.set(known);
+                duressPrev = known;
+                // the client stamps each known card on a face-down card of that hand: more known cards than cards in the hand shows a later draw face-up
+                ZoneInfo hand = zones.get(42);
+                int held = hand == null ? 0 : hand.getObjectInstanceIdsCount();
+                if (known != duressLogged[0] || held != duressLogged[1]) {
+                    System.out.println("[selfplay] duress: turn " + turnNo + ", " + known + " known of " + held + " in the AI's hand");
+                    duressLogged[0] = known; duressLogged[1] = held;
+                }
+                if (known > held) {
+                    KNOWN_HAND_GREW.incrementAndGet();
+                    problem("duress rig: " + known + " known cards for an AI hand of " + held);
+                }
+                // the known cards themselves are shown face-up in the hand (so the client stamps nothing on the hidden ones), and only those
+                int faceUp = 0;
+                if (hand != null) for (int id : hand.getObjectInstanceIdsList()) { GameObjectInfo o = objs.get(id); if (o != null && o.getGrpId() != 0) faceUp++; }
+                if (faceUp != known) {
+                    KNOWN_HAND_GREW.incrementAndGet();
+                    problem("duress rig: " + faceUp + " face-up cards in the AI's hand, " + known + " known");
+                }
+            }
             if ("foretell".equals(System.getProperty("mtga.rig"))) {      // a foretold card listed with a cast in the state (the client keeps it by the hand)
                 for (com.wizards.mtga.gre.ActionInfo ai : gs.getActionsList()) {
                     GameObjectInfo o = objs.get(ai.getAction().getInstanceId());

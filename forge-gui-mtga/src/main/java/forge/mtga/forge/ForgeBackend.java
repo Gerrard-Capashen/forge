@@ -188,7 +188,7 @@ public final class ForgeBackend implements GameBackend {
                  ClientMessageType_NumericInputResp, ClientMessageType_DistributionResp, ClientMessageType_OrderResp, ClientMessageType_CastingTimeOptionsResp,
                  ClientMessageType_EffectCostResp, ClientMessageType_EnterSideboardingReq, ClientMessageType_SubmitDeckResp,
                  ClientMessageType_ChooseStartingPlayerResp, ClientMessageType_PerformAutoTapActionsResp,
-                 ClientMessageType_UndoReq -> inbox.add(msg);
+                 ClientMessageType_UndoReq, ClientMessageType_AssignDamageResp -> inbox.add(msg);
             case ClientMessageType_SetSettingsReq -> {
                 settings.merge(msg.getSetSettingsReq().getSettings(), msg.getSetSettingsReq().getTurnNumber());
                 System.out.println("[mtga] settings now: " + settings);
@@ -1311,6 +1311,46 @@ public final class ForgeBackend implements GameBackend {
             rigAdd(opponent, "Grizzly Bears", ZoneType.Hand, 0);
             return;
         }
+        if ("unlesssac".equals(rig)) {      // "unless that player sacrifices": the AI's Rottenmouth Viper (attacks: lose 4 life unless you sacrifice a nonland permanent or
+                                            // discard) and my Way of the Deathbringer (its Jace's -2: "you may sacrifice a creature"). 4 Swamps, 2 Grizzly Bears and a Mind
+                                            // Stone in play: paying must ask which permanent, not pick one for the player
+            for (int i = 0; i < 4; i++) rigAdd(p, "Swamp", ZoneType.Battlefield, 0);
+            for (int i = 0; i < 2; i++) rigAdd(p, "Grizzly Bears", ZoneType.Battlefield, 0);
+            rigAdd(p, "Mind Stone", ZoneType.Battlefield, 0);
+            rigAdd(p, "Way of the Deathbringer", ZoneType.Hand, 0);
+            rigAdd(opponent, "Rottenmouth Viper", ZoneType.Battlefield, 0);
+            return;
+        }
+        if ("tablet".equals(rig)) {      // Tablet of Discovery ("mill a card. You may play that card this turn") x2 + 6 Mountains; a Lightning Bolt on top of my library,
+                                         // Mountains under it: the milled Bolt is castable from the graveyard this turn only (then it leaves the hand area), the milled
+                                         // Mountain is playable as the land drop and listed by the hand even once the land drop is spent (a Mountain in hand to spend it)
+            for (int i = 0; i < 6; i++) rigAdd(p, "Mountain", ZoneType.Battlefield, 0);
+            for (int i = 0; i < 2; i++) rigAdd(p, "Tablet of Discovery", ZoneType.Hand, 0);
+            rigAdd(p, "Mountain", ZoneType.Hand, 0);      // played first, the milled Mountain waits by the hand with the land drop spent
+            forge.item.PaperCard bolt = forge.StaticData.instance().getCommonCards().getUniqueByName("Lightning Bolt");
+            if (bolt != null) {
+                Card c = Card.fromPaperCard(bolt, p);
+                c.setGameTimestamp(game.getNextTimestamp());
+                p.getZone(ZoneType.Library).add(c, 0);
+                System.out.println("[mtga] rig: Lightning Bolt on top of the library, instance " + iid(c));
+            }
+            return;
+        }
+        if ("duress".equals(rig)) {      // Duress + a Swamp; the AI holds Hill Giant, Lightning Bolt and Shock besides its lands: the revealed hand stays known while
+                                         // those cards stay there, the cards the AI draws later stay hidden
+            rigAdd(p, "Swamp", ZoneType.Battlefield, 0);
+            rigAdd(p, "Duress", ZoneType.Hand, 0);
+            for (String n : List.of("Hill Giant", "Lightning Bolt", "Shock")) rigAdd(opponent, n, ZoneType.Hand, 0);
+            return;
+        }
+        if ("dmgassign".equals(rig)) {      // Prized Unicorn (all creatures able to block it do so) + a Forest; the AI has two Ornithopters (0/2, they never attack, so they are
+                                            // untapped on my turn): attacking, the Unicorn is blocked by both and I divide its 2 damage in the assign-damage browser
+                                            // (both on one, or one each)
+            rigAdd(p, "Forest", ZoneType.Battlefield, 0);
+            rigAdd(p, "Prized Unicorn", ZoneType.Battlefield, 0);
+            for (int i = 0; i < 2; i++) rigAdd(opponent, "Ornithopter", ZoneType.Battlefield, 0);
+            return;
+        }
         if ("conjure".equals(rig)) {      // Toralf's Disciple (haste; attacking conjures four Lightning Bolts into my library) + 2 Mountains: the made cards
                                           // must be announced (CardCreated), not appear in the library without a word
             for (int i = 0; i < 2; i++) rigAdd(p, "Mountain", ZoneType.Battlefield, 0);
@@ -1672,6 +1712,7 @@ public final class ForgeBackend implements GameBackend {
      * total reaches minWeight (SelectNReq weights, parallel to ids; a weighted request opens the sum-aware workflow).
      */
     CardCollection askCostSelection(List<Card> options, int min, int max, int promptId, Card source, List<Integer> weights, int minWeight) {
+        COST_SELECTIONS.incrementAndGet();
         int amount = max;
         Map<Integer, Card> byId = new HashMap<>();
         GREToClientMessage.Builder req = req(GREMessageType.GREMessageType_PayCostsReq);
@@ -2480,6 +2521,8 @@ public final class ForgeBackend implements GameBackend {
 
     /** Graveyard cards dropped from beside the hand once their permission ended (SelfPlay asserts it for the snapback rig). */
     public static final java.util.concurrent.atomic.AtomicInteger GRAVEYARD_DROPPED = new java.util.concurrent.atomic.AtomicInteger();
+    /** Lands with a one-off play permission listed by the hand while they cannot be played now (land drop spent; the tablet rig). */
+    public static final java.util.concurrent.atomic.AtomicInteger LAND_LISTED_UNPLAYABLE = new java.util.concurrent.atomic.AtomicInteger();
 
     /** Has this graveyard card any way to be cast or activated from there now or on a later turn (timing and mana aside)? */
     private static boolean usableFromGraveyard(Card c, Player me) {
@@ -2630,6 +2673,18 @@ public final class ForgeBackend implements GameBackend {
         for (Card c : me.getCardsIn(ZoneType.Exile)) {
             if (!c.isForetold() || c.getOwner() != me || listed.contains(iid(c))) continue;
             fromOtherZones.add(Action.newBuilder().setActionType(ActionType.ActionType_Cast).setGrpId(grp(c)).setInstanceId(iid(c)).build());
+            listed.add(iid(c));
+        }
+        // a land given "you may play that card this turn" by an effect (Tablet of Discovery's milled card, impulse draws) stays by the hand while the
+        // permission lasts, also once the land drop is spent: it went back to the graveyard pile and looked like the permission was never given.
+        // A standing permission on a permanent (Icetill Explorer: every land in the graveyard) still lists them only while a land can be played
+        for (Card c : me.getCardsIn(List.of(ZoneType.Graveyard, ZoneType.Exile))) {
+            if (!c.isLand() || listed.contains(iid(c))) continue;
+            boolean granted = false;
+            for (forge.game.card.CardPlayOption o : c.mayPlay(me)) if (o.getHost() != null && o.getHost().isImmutable()) granted = true;
+            if (!granted) continue;
+            fromOtherZones.add(Action.newBuilder().setActionType(ActionType.ActionType_Play).setGrpId(grp(c)).setInstanceId(iid(c)).build());
+            LAND_LISTED_UNPLAYABLE.incrementAndGet();
         }
         for (Action a : fromOtherZones) otherZoneActions.putIfAbsent(a.getInstanceId(), new ArrayList<>());
         for (Integer k : new ArrayList<>(otherZoneActions.keySet())) {
@@ -2919,6 +2974,78 @@ public final class ForgeBackend implements GameBackend {
         }
         session.sendGre(req(GREMessageType.GREMessageType_SubmitBlockersResp));
     }
+
+    /** Non-mana cost selections asked; "unless" costs paid with a choice of the player (SelfPlay asserts it for the unlesssac rig). */
+    public static final java.util.concurrent.atomic.AtomicInteger COST_SELECTIONS = new java.util.concurrent.atomic.AtomicInteger(),
+            UNLESS_COST_CHOSEN = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Times the human was asked to divide combat damage (SelfPlay asserts it for the dmgassign rig). */
+    public static final java.util.concurrent.atomic.AtomicInteger DAMAGE_ASSIGN_ASKED = new java.util.concurrent.atomic.AtomicInteger(),
+            DAMAGE_ASSIGN_APPLIED = new java.util.concurrent.atomic.AtomicInteger();
+
+    /**
+     * Combat damage of one creature divided among several blockers (or a trampler's excess to the player / planeswalker): Arena's
+     * assign-damage browser. An AssignDamageReq with one DamageAssigner (the creature, its total damage); each blocker is an assignment
+     * whose minDamage is the damage that is lethal to it (the client marks it, auto-assign uses it) and whose assignedDamage is the
+     * suggested split; with trample the attacked player or permanent is one more assignment (the client then insists on lethal to every
+     * blocker first). Answered by AssignDamageResp with the same assigner and the chosen amounts. Null: keep Forge's own split.
+     */
+    Map<Card, Integer> askAssignDamage(Card attacker, List<Card> blockers, int damage, GameEntity defender, Map<Card, Integer> suggested) {
+        boolean toQuarry = defender != null && attacker.isAttacking()
+                && (attacker.hasKeyword(forge.game.keyword.Keyword.TRAMPLE) || (attacker.hasKeyword("Trample:Planeswalker") && defender instanceof Card));
+        int quarryId = !toQuarry ? 0 : defender instanceof Player p ? StateSync.seat(p, human) : iid((Card) defender);
+        Map<Integer, Card> byId = new java.util.LinkedHashMap<>();
+        com.wizards.mtga.gre.DamageAssigner.Builder da = com.wizards.mtga.gre.DamageAssigner.newBuilder().setInstanceId(iid(attacker)).setTotalDamage(damage);
+        for (Card b : blockers) {
+            int lethal = Math.max(1, forge.ai.ComputerUtilCombat.getEnoughDamageToKill(b, damage, attacker, true));
+            int id = iid(b);
+            byId.put(id, b);
+            da.addAssignments(com.wizards.mtga.gre.DamageAssignment.newBuilder().setInstanceId(id).setMinDamage(Math.min(lethal, damage))
+                    .setMaxDamage(damage).setAssignedDamage(suggested == null ? 0 : suggested.getOrDefault(b, 0)));
+        }
+        if (quarryId != 0) {
+            da.addAssignments(com.wizards.mtga.gre.DamageAssignment.newBuilder().setInstanceId(quarryId).setMaxDamage(damage)
+                    .setAssignedDamage(suggested == null ? 0 : suggested.getOrDefault(null, 0)));
+        }
+        GREToClientMessage.Builder req = req(GREMessageType.GREMessageType_AssignDamageReq);
+        req.getAssignDamageReqBuilder().addDamageAssigners(da);
+        req.getPromptBuilder().setPromptId(PROMPT_ASSIGN_DAMAGE);
+        System.out.println("[mtga] asking damage assignment for " + attacker + " (" + damage + ") among " + byId.keySet() + (quarryId != 0 ? " + " + quarryId : ""));
+        DAMAGE_ASSIGN_ASKED.incrementAndGet();
+        sendRequest(req);
+        ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_AssignDamageResp));
+        System.out.println("[mtga] client damage assignment " + r.getAssignDamageResp().toString().replace("\n", " "));
+        Map<Card, Integer> out = new HashMap<>();
+        int total = 0;
+        for (com.wizards.mtga.gre.DamageAssigner a : r.getAssignDamageResp().getAssignersList()) {
+            if (a.getInstanceId() != iid(attacker)) continue;
+            for (com.wizards.mtga.gre.DamageAssignment x : a.getAssignmentsList()) {
+                int n = x.getAssignedDamage();
+                if (n <= 0) continue;
+                if (quarryId != 0 && x.getInstanceId() == quarryId) out.merge(null, n, Integer::sum);
+                else if (byId.containsKey(x.getInstanceId())) out.merge(byId.get(x.getInstanceId()), n, Integer::sum);
+                else continue;
+                total += n;
+            }
+        }
+        if (total == damage) DAMAGE_ASSIGN_APPLIED.incrementAndGet();
+        if (total != damage) {
+            System.out.println("[mtga] damage assignment adds up to " + total + ", not " + damage + ": keeping the suggested split");
+            return null;
+        }
+        // trample: the player gets damage only once every blocker has lethal damage assigned (the client checks it too)
+        if (out.containsKey(null)) {
+            for (Card b : blockers) {
+                if (out.getOrDefault(b, 0) < Math.min(damage, Math.max(1, forge.ai.ComputerUtilCombat.getEnoughDamageToKill(b, damage, attacker, true)))) {
+                    System.out.println("[mtga] trample damage to the player before lethal to " + b + ": keeping the suggested split");
+                    return null;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static final int PROMPT_ASSIGN_DAMAGE = 8;      // PromptMessage_AssignDamageReq
 
     // ---- targeting ---------------------------------------------------------------------------------------------
 
@@ -4594,6 +4721,19 @@ public final class ForgeBackend implements GameBackend {
 
         @Override public void declareBlockers(Player defender, forge.game.combat.Combat combat) { askBlockers(defender, combat); }
 
+        /** Combat damage of a creature blocked by several (or a trampler): the player divides it in Arena's assign-damage browser. */
+        @Override
+        public Map<Card, Integer> assignCombatDamage(Card attacker, CardCollectionView blockers, CardCollectionView remaining, int damageDealt, GameEntity defender, boolean overrideOrder) {
+            Map<Card, Integer> ai = super.assignCombatDamage(attacker, blockers, remaining, damageDealt, defender, overrideOrder);
+            if (!live() || damageDealt <= 0 || blockers.isEmpty()) return ai;
+            boolean trample = defender != null && attacker.isAttacking() && attacker.hasKeyword(forge.game.keyword.Keyword.TRAMPLE);
+            boolean choice = blockers.size() > 1
+                    || (trample && damageDealt > Math.max(1, forge.ai.ComputerUtilCombat.getEnoughDamageToKill(blockers.get(0), damageDealt, attacker, true)));
+            if (!choice) return ai;
+            Map<Card, Integer> chosen = askAssignDamage(attacker, new ArrayList<>(blockers), damageDealt, defender, ai);
+            return chosen != null ? chosen : ai;
+        }
+
         // -- optional choices / replacement effects --
 
         @Override
@@ -4632,7 +4772,12 @@ public final class ForgeBackend implements GameBackend {
             }
             if (!askOptional(host, prompt, params, "pay " + costText, reAbility)) return false;
             final forge.game.cost.CostPayment pay = new forge.game.cost.CostPayment(cost, sa);
-            return pay.payComputerCosts(new forge.ai.AiCostDecision(player, sa, true));
+            // "unless that player sacrifices a nonland permanent" (Rottenmouth Viper), "you may sacrifice a creature" (Way of the Deathbringer):
+            // the player picks what to pay with; the AI decision maker chose the permanent by itself
+            int asked = COST_SELECTIONS.get();
+            boolean paid = pay.payComputerCosts(new MtgaCostDecision(player, sa, true));
+            if (paid && COST_SELECTIONS.get() > asked) UNLESS_COST_CHOSEN.incrementAndGet();
+            return paid;
         }
 
         @Override

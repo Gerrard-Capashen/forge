@@ -851,7 +851,11 @@ public final class StateSync {
             // "Your opponents play with their hands revealed" (Telepathy, MayLookAt on their hand): the card is known, shown face-up in their hand
             // like a revealed one (a RevealedCard object over the hidden card)
             if (hidden && t == ZoneType.Hand && c.mayPlayerLook(human) && revealsHand(c)) knownCards.add(c.getId());
-            s.objs.put(iid, objectInfo(s, c, iid, zid, t, hidden && !revealed.contains(c.getId()) && !keptRevealed(c)));
+            // a known card of the opponent's hand (Duress, Thoughtseize, Telepathy) is shown as itself, not only as a RevealedCard object: the client
+            // stamps a RevealedCard on any face-down card of that hand, and when a known card left the hand its stamp moved to another face-down
+            // card (often the one just drawn), so later draws looked revealed. A face-up hand object keeps the stamp off the hidden cards
+            boolean knownInHand = hidden && t == ZoneType.Hand && knownCards.contains(c.getId());
+            s.objs.put(iid, objectInfo(s, c, iid, zid, t, hidden && !revealed.contains(c.getId()) && !keptRevealed(c) && !knownInHand));
             if (t == ZoneType.Battlefield && c.isRoom()) addRoomHalves(s, z, c, iid, zid);
             if (t == ZoneType.Battlefield && c.hasMergedCard()) addMutationChildren(s, c, iid);
         }
@@ -1135,7 +1139,7 @@ public final class StateSync {
         o.setVisibility(priv ? Visibility.Visibility_Private : Visibility.Visibility_Public);
         if (t == ZoneType.Hand) {
             o.addViewers(owner);
-            if (owner != HUMAN_SEAT && ai.isControlled() && ai.getControllingPlayer() == human) o.addViewers(HUMAN_SEAT);
+            if (owner != HUMAN_SEAT && ((ai.isControlled() && ai.getControllingPlayer() == human) || knownCards.contains(c.getId()))) o.addViewers(HUMAN_SEAT);
         } else if (t == ZoneType.Library) o.addViewers(HUMAN_SEAT);
         // a face-down card in exile is described by its face-up side (the face-down state is a blank card)
         forge.card.CardTypeView shownType = exiledFaceDown ? c.getState(forge.card.CardStateName.Original).getType() : c.getType();
