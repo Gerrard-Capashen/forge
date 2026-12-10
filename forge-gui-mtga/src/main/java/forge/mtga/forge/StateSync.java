@@ -411,6 +411,8 @@ public final class StateSync {
             g = db.grpId(name);
             grpByName.put(name, g);
         }
+        // a name an effect gave it that no card has (Tenth District Hero "becomes ... named Mileva, the Stalwart"): the printed card
+        if (g == 0 && c.getPaperCard() != null && !c.getPaperCard().getName().equals(name)) return db.grpId(c.getPaperCard().getName());
         return g;
     }
 

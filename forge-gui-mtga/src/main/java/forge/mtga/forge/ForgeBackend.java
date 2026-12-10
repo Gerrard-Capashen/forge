@@ -1343,6 +1343,12 @@ public final class ForgeBackend implements GameBackend {
             for (String n : List.of("Hill Giant", "Lightning Bolt", "Shock")) rigAdd(opponent, n, ZoneType.Hand, 0);
             return;
         }
+        if ("flunkies".equals(rig)) {      // Mogg Flunkies ("can't attack alone") is my only creature; the AI is passive: declaring it alone must be refused
+                                           // (the client's CannotAttackAlone warning keeps Submit off), and taking it back must end the declaration
+            for (int i = 0; i < 3; i++) rigAdd(p, "Mountain", ZoneType.Battlefield, 0);
+            rigAdd(p, "Mogg Flunkies", ZoneType.Battlefield, 0);
+            return;
+        }
         if ("dmgassign".equals(rig)) {      // Prized Unicorn (all creatures able to block it do so) + a Forest; the AI has two Ornithopters (0/2, they never attack, so they are
                                             // untapped on my turn): attacking, the Unicorn is blocked by both and I divide its 2 damage in the assign-damage browser
                                             // (both on one, or one each)
@@ -2790,6 +2796,14 @@ public final class ForgeBackend implements GameBackend {
         if (legal.isEmpty()) return;
         List<Card> candidates = new ArrayList<>(legal.keySet());
         Map<Card, GameEntity> chosen = new java.util.LinkedHashMap<>();      // attacker -> the defender the player picked
+        // Forge asks again after an illegal declaration (Mogg Flunkies alone) with those attackers still in combat: start from them, so the
+        // player sees them selected and taking one back really takes it out of combat
+        for (Card c : candidates) {
+            if (!combat.isAttacking(c)) continue;
+            GameEntity d = combat.getDefenderByAttacker(c);
+            chosen.put(c, d != null && legal.get(c).contains(d) ? d : preferredDefender(legal.get(c)));
+        }
+        attackCombat = combat;
         // "You may exert this creature as it attacks": the client shows Attack / Exert for an attacker listed twice, the second time
         // with alternativeGrpId 162 (AbilityType_Exert); Forge asks exertAttackers right after the declaration
         exertable.clear();
@@ -2829,7 +2843,12 @@ public final class ForgeBackend implements GameBackend {
             }
             break;
         }
-        for (Map.Entry<Card, GameEntity> e : chosen.entrySet()) combat.addAttacker(e.getKey(), e.getValue());
+        for (Card c : candidates) if (combat.isAttacking(c) && !chosen.containsKey(c)) combat.removeFromCombat(c);
+        for (Map.Entry<Card, GameEntity> e : chosen.entrySet()) {
+            if (!combat.isAttacking(e.getKey()) || combat.getDefenderByAttacker(e.getKey()) != e.getValue()) combat.addAttacker(e.getKey(), e.getValue());
+        }
+        if (!aloneWarnings(chosen).isEmpty()) System.out.println("[mtga] attack refused: " + aloneWarnings(chosen).keySet() + " can't attack alone");
+        attackCombat = null;
         exerting.retainAll(chosen.keySet());
         if (!exerting.isEmpty()) System.out.println("[mtga] exerting " + exerting);
         session.sendGre(req(GREMessageType.GREMessageType_SubmitAttackersResp));
@@ -2874,8 +2893,45 @@ public final class ForgeBackend implements GameBackend {
                 req.getDeclareAttackersReqBuilder().addAttackers(x).addQualifiedAttackers(plainExert);
             }
         }
+        // "can't attack alone" (Mogg Flunkies): the client marks the creature and keeps Submit disabled while the warning stands
+        for (Card c : aloneWarnings(chosen).keySet()) {
+            req.getDeclareAttackersReqBuilder().addAttackWarnings(com.wizards.mtga.gre.AttackWarning.newBuilder()
+                    .setInstanceId(iid(c)).setType(com.wizards.mtga.gre.AttackWarningType.AttackWarningType_CannotAttackAlone).setWarningPromptId(cantAttackAlonePrompt()));
+        }
         req.getDeclareAttackersReqBuilder().setCanSubmitAttackers(true);
         return req;
+    }
+
+    /** Client prompt "This creature can't attack alone." (the card database's Prompts table; 120 in today's client). */
+    private int cantAttackAlonePrompt() {
+        int id = db.promptId("This creature can't attack alone.");
+        return id != 0 ? id : 120;
+    }
+    /** The combat whose attackers are being asked (null outside askAttackers): the other attackers and Forge's attack restrictions. */
+    private forge.game.combat.Combat attackCombat;
+
+    /**
+     * Chosen attackers that break a "can't attack alone" restriction (also "only with two others", Forge's NEED_TWO_OTHERS) with this
+     * selection plus any attackers already in combat that are not the player's to choose.
+     */
+    private Map<Card, forge.game.combat.AttackRestrictionType> aloneWarnings(Map<Card, GameEntity> chosen) {
+        Map<Card, forge.game.combat.AttackRestrictionType> out = new java.util.LinkedHashMap<>();
+        forge.game.combat.Combat combat = attackCombat;
+        if (combat == null || chosen.isEmpty()) return out;
+        Map<Card, GameEntity> all = new java.util.LinkedHashMap<>();
+        for (Map.Entry<Card, GameEntity> e : combat.getAttackersAndDefenders().entrySet()) {
+            if (!e.getKey().getController().equals(chosen.keySet().iterator().next().getController())) all.put(e.getKey(), e.getValue());
+        }
+        all.putAll(chosen);
+        Map<Card, forge.game.combat.AttackRestriction> restrictions = combat.getAttackConstraints().getRestrictions();
+        for (Card c : chosen.keySet()) {
+            forge.game.combat.AttackRestriction r = restrictions.get(c);
+            if (r == null) continue;
+            for (forge.game.combat.AttackRestrictionType t : r.getViolation(all)) {
+                if (t == forge.game.combat.AttackRestrictionType.NOT_ALONE || t == forge.game.combat.AttackRestrictionType.NEED_TWO_OTHERS) out.put(c, t);
+            }
+        }
+        return out;
     }
 
     private com.wizards.mtga.gre.DamageRecipient recipientOf(GameEntity d) {

@@ -113,10 +113,17 @@ public final class QueueCheck {
             check(b != null && "Brawl".equals(b.get("QueueType").getAsString()) && b.get("EventNameBO3").isJsonNull(), id + " is a best-of-one queue of the Brawl tab");
         }
         java.util.function.Predicate<String> brawlLegal = formats.legalIn("Brawl");
+        long brawlStart = System.nanoTime();
         forge.mtga.AiDecks.Choice brawl = forge.mtga.AiDecks.commander(n -> db.grpId(n) != 0 && brawlLegal.test(n), "Brawl");
+        long brawlMillis = (System.nanoTime() - brawlStart) / 1_000_000;
         int brawlCards = brawl.cards().values().stream().mapToInt(Integer::intValue).sum();
-        System.out.println("  AI Brawl deck: " + brawl.name() + ", " + brawlCards + " cards + " + brawl.commanders());
+        int brawlBasics = 0;
+        for (Map.Entry<String, Integer> e : brawl.cards().entrySet()) if (java.util.List.of("Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes").contains(e.getKey())) brawlBasics += e.getValue();
+        System.out.println("  AI Brawl deck: " + brawl.name() + ", " + brawlCards + " cards (" + brawlBasics + " basic lands) + " + brawl.commanders() + " in " + brawlMillis + " ms");
         check(brawl.commanders().size() == 1 && brawlCards == 99, "the AI's Brawl deck is 99 cards and a commander");
+        // 2026-12-06 report: Bot Play: Brawl failed to join. The deck was built from all of Forge's cards and a third of it was missing from
+        // Arena's pool, so 60 decks were built (long enough for the client to give up on EventEnterPairing) and still ended up half basic lands
+        check(brawlMillis < 20_000 && brawlBasics <= 45, "the AI's Brawl deck is built quickly from Brawl cards (" + brawlMillis + " ms, " + brawlBasics + " basic lands)");
         java.util.function.Predicate<String> edhLegal = formats.legalIn("Commander");
         forge.mtga.AiDecks.Choice edh = forge.mtga.AiDecks.commander(n -> db.grpId(n) != 0 && edhLegal.test(n), "Commander");
         check(formats.problem("Commander", edh.cards(), edh.commanders(), 0) == null, "Commander accepts the generated deck: " + formats.problem("Commander", edh.cards(), edh.commanders(), 0));
@@ -145,6 +152,16 @@ public final class QueueCheck {
             if ("DirectGameForty".equals(f.getName())) fortyFormat = f.getMainDeckQuota().getMin() == 40 && f.getFormatTypeInternal() == 3;
         }
         check(fortyFormat, "the client gets a DirectGameForty format: 40 cards, constructed type");
+        // 2026-12-06 report: drafted decks were not legal there. A constructed-type format caps each card at 4 over main deck and sideboard;
+        // a drafted pool easily has 5 of a common. Limited has no copy limit: the client is told so (unrestricted counts, rarity quotas above 4)
+        check(formats.problem(forty, deck("Shock", 6, "Mountain", 34), 0) == null && formats.problem("Standard", deck("Shock", 6, "Mountain", 54), 0) != null,
+                "the 40-card slot takes 6 copies of a card (Standard still refuses them)");
+        int unlimitedFormats = 0;
+        for (com.wizards.mtga.fd.FormatConfigInfo f : formats.response().getFormatsList()) {
+            if (("DirectGameForty".equals(f.getName()) || ForgeFormats.DRAFT_DECK.equals(f.getName())) && f.getCardCountRestrictionInternal() == 2
+                    && f.getRarityPerCardQuotasInternalCount() == 5 && f.getRarityPerCardQuotasInternalMap().values().stream().allMatch(quota -> quota.getMax() > 4)) unlimitedFormats++;
+        }
+        check(unlimitedFormats == 2, "DirectGameForty and Draft tell the client there is no copy limit");
 
         Map<String, Integer> bolt = deck("Lightning Bolt", 4, "Mountain", 56);
         check(formats.problem("Modern", bolt, 0) == null, "Modern accepts Bolt + Mountain");

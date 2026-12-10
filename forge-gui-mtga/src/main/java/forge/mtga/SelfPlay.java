@@ -221,6 +221,11 @@ public final class SelfPlay {
                 System.out.println("  chimes rig: player choices asked " + PLAYER_CHOICES.get() + (PLAYER_CHOICES.get() > 0 ? "" : "  (WRONG)"));
                 if (PLAYER_CHOICES.get() == 0) failed++;
             }
+            if (rig.equals("flunkies")) {      // Mogg Flunkies alone: warned, refused with it still selected, and taking it back ended the declaration
+                boolean ok = ALONE_WARNED.get() > 0 && ALONE_RESELECTED.get() > 0 && ALONE_FINISHED.get() > 0;
+                System.out.println("  flunkies rig: warned " + ALONE_WARNED.get() + ", re-asked with it selected " + ALONE_RESELECTED.get() + ", declarations finished " + ALONE_FINISHED.get() + (ok ? "" : "  (WRONG)"));
+                if (!ok) failed++;
+            }
             if (rig.equals("exert")) {      // the exerters listed a second time with the Exert alternative
                 System.out.println("  exert rig: attack declarations offering Exert " + EXERT_OFFERED.get() + (EXERT_OFFERED.get() > 0 ? "" : "  (WRONG)"));
                 if (EXERT_OFFERED.get() == 0) failed++;
@@ -817,6 +822,9 @@ public final class SelfPlay {
             MODE_TEXT_CHOICES = new java.util.concurrent.atomic.AtomicInteger(), SUBTYPE_CHOICES = new java.util.concurrent.atomic.AtomicInteger(),
             CHANDRA_X = new java.util.concurrent.atomic.AtomicInteger(), CHANDRA_X_MAX = new java.util.concurrent.atomic.AtomicInteger(),
             XTARGETS_MAX = new java.util.concurrent.atomic.AtomicInteger(-1);
+    /** Rig flunkies: declarations that warned "can't attack alone", re-asks that still showed the refused attacker, declarations finished after taking it back. */
+    static final java.util.concurrent.atomic.AtomicInteger ALONE_WARNED = new java.util.concurrent.atomic.AtomicInteger(), ALONE_RESELECTED = new java.util.concurrent.atomic.AtomicInteger(),
+            ALONE_FINISHED = new java.util.concurrent.atomic.AtomicInteger();
     /** Undo presses by request type (-Dselfplay.undo) and payment prompts that offered the auto-pay button. */
     static final Map<String, Integer> UNDOS = new java.util.concurrent.ConcurrentHashMap<>();
     static final java.util.concurrent.atomic.AtomicInteger AUTO_PAYS_OFFERED = new java.util.concurrent.atomic.AtomicInteger();
@@ -853,6 +861,8 @@ public final class SelfPlay {
         com.wizards.mtga.gre.GameInfo info = com.wizards.mtga.gre.GameInfo.getDefaultInstance();
         final Map<String, Integer> tokenDeleted = new TreeMap<>();
         private ArrayDeque<Attacker> attackPlan;
+        /** Rig flunkies: where this client is in its declare-alone / take-back script, and attack requests since the script started. */
+        private int aloneStage, aloneAsks, aloneTurn = -1;
         private final Set<Integer> expectedAttackers = new HashSet<>();
         String result = "?";
         /** Emotes the opponent's client sent (UIMessage OnChat). */
@@ -1097,7 +1107,7 @@ public final class SelfPlay {
                 case GREMessageType_MulliganReq -> {
                     requests++;
                     boolean mull = mulligans < 2 && rnd.nextInt(3) == 0 && !"sami".equals(System.getProperty("mtga.rig")) && !"mill".equals(System.getProperty("mtga.rig")) && !"room".equals(System.getProperty("mtga.rig")) && !"arrow".equals(System.getProperty("mtga.rig")) && !"phasing".equals(System.getProperty("mtga.rig")) && !"addcost".equals(System.getProperty("mtga.rig")) && !"sprawl".equals(System.getProperty("mtga.rig")) && !"reduce".equals(System.getProperty("mtga.rig")) && !"station".equals(System.getProperty("mtga.rig")) && !"reflect".equals(System.getProperty("mtga.rig"))
-                            && !java.util.Set.of("flail", "butcher", "gemstone", "wish", "xanathar", "coverup", "mdfc", "bo3pips", "xantcha", "chimes", "exert", "charm", "pandemonium", "minusx", "conjure", "xtargets", "theend", "rollick", "mutate", "foretell", "suspend", "anor", "telepathy", "trigorder", "snapback", "unlesssac", "tablet", "duress", "dmgassign").contains(String.valueOf(System.getProperty("mtga.rig")));      // a rig keeps its hand: a mulligan would shuffle the rigged cards away
+                            && !java.util.Set.of("flail", "butcher", "gemstone", "wish", "xanathar", "coverup", "mdfc", "bo3pips", "xantcha", "chimes", "exert", "charm", "pandemonium", "minusx", "conjure", "xtargets", "theend", "rollick", "mutate", "foretell", "suspend", "anor", "telepathy", "trigorder", "snapback", "unlesssac", "tablet", "duress", "dmgassign", "flunkies").contains(String.valueOf(System.getProperty("mtga.rig")));      // a rig keeps its hand: a mulligan would shuffle the rigged cards away
                     if (mull) mulligans++;
                     // rigs (-Dmtga.rig) replace the opening hand on purpose
                     if (zone(32).getObjectInstanceIdsCount() != 7 && System.getProperty("mtga.rig") == null) problem("mulligan offered with hand of " + zone(32).getObjectInstanceIdsCount());
@@ -1498,6 +1508,55 @@ public final class SelfPlay {
                     requests++;
                     DeclareAttackersReq dr = g.getDeclareAttackersReq();
                     if (dr.getQualifiedAttackersList().stream().anyMatch(a -> a.getAlternativeGrpId() == 162)) EXERT_OFFERED.incrementAndGet();
+                    if ("flunkies".equals(System.getProperty("mtga.rig")) && dr.getAttackersCount() > 0) {      // the lone Mogg Flunkies: declare it, submit despite the warning, take it back
+                        Attacker flunkies = dr.getAttackers(0);
+                        boolean warned = dr.getAttackWarningsList().stream().anyMatch(w -> w.getType() == com.wizards.mtga.gre.AttackWarningType.AttackWarningType_CannotAttackAlone);
+                        if (++aloneAsks > 30) {      // the old loop: the refused attacker stayed in combat whatever the player did
+                            problem("flunkies rig: attack declaration asked again and again");
+                            ClientToGREMessage.Builder c = msg(ClientMessageType.ClientMessageType_ConcedeReq);
+                            c.getConcedeReqBuilder().setScope(com.wizards.mtga.gre.MatchScope.MatchScope_Game);
+                            reply(c);
+                            break;
+                        }
+                        switch (aloneStage) {
+                            case 0 -> {      // declare it alone
+                                aloneStage = 1;
+                                aloneTurn = turnNo;
+                                ClientToGREMessage.Builder r = msg(ClientMessageType.ClientMessageType_DeclareAttackersResp);
+                                r.getDeclareAttackersRespBuilder().addSelectedAttackers(flunkies.toBuilder().setSelectedDamageRecipient(flunkies.getLegalDamageRecipients(0)));
+                                reply(r);
+                            }
+                            case 1 -> {      // the echo warns; submit anyway (the real client keeps Submit disabled)
+                                if (warned) ALONE_WARNED.incrementAndGet();
+                                aloneStage = 2;
+                                reply(msg(ClientMessageType.ClientMessageType_SubmitAttackersReq));
+                            }
+                            case 2 -> {      // refused and asked again: it is still selected; take it back
+                                if (flunkies.hasSelectedDamageRecipient() && warned) ALONE_RESELECTED.incrementAndGet();
+                                aloneStage = 3;
+                                ClientToGREMessage.Builder r = msg(ClientMessageType.ClientMessageType_DeclareAttackersResp);
+                                r.getDeclareAttackersRespBuilder().addSelectedAttackers(flunkies.toBuilder().clearSelectedDamageRecipient());
+                                reply(r);
+                            }
+                            case 3 -> {      // nothing selected, no warning: no attack
+                                if (warned || flunkies.hasSelectedDamageRecipient()) problem("flunkies rig: still declared / warned after taking it back");
+                                aloneStage = 4;
+                                reply(msg(ClientMessageType.ClientMessageType_SubmitAttackersReq));
+                            }
+                            default -> {      // a later declaration: on a later turn the last one ended; on the same turn it was asked again
+                                if (turnNo != aloneTurn) {
+                                    ALONE_FINISHED.incrementAndGet();
+                                    aloneAsks = 1;
+                                } else problem("flunkies rig: asked again after taking the attacker back");
+                                aloneTurn = turnNo;
+                                ClientToGREMessage.Builder r = msg(ClientMessageType.ClientMessageType_DeclareAttackersResp);
+                                r.getDeclareAttackersRespBuilder().addSelectedAttackers(flunkies.toBuilder().setSelectedDamageRecipient(flunkies.getLegalDamageRecipients(0)));
+                                aloneStage = 1;
+                                reply(r);
+                            }
+                        }
+                        break;
+                    }
                     if (attackPlan == null) {      // new declaration: all-attack, none, or click attackers one by one (deltas)
                         attackPlan = new ArrayDeque<>();
                         expectedAttackers.clear();

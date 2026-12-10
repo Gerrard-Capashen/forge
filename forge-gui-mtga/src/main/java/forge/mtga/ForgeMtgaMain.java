@@ -313,7 +313,7 @@ public final class ForgeMtgaMain {
             red.clear();
             red.put("Mountain", 40);
         }
-        if (java.util.Set.of("rollick", "mutate", "foretell", "suspend", "anor", "telepathy", "trigorder", "snapback", "unlesssac", "tablet", "duress", "dmgassign").contains(String.valueOf(rig))) {      // test rigs for the 2026-11-27 reports:
+        if (java.util.Set.of("rollick", "mutate", "foretell", "suspend", "anor", "telepathy", "trigorder", "snapback", "unlesssac", "tablet", "duress", "dmgassign", "flunkies").contains(String.valueOf(rig))) {      // test rigs for the 2026-11-27 reports:
             // Deadly Rollick free with mana open, mutate, foretold and suspended cards in exile, Flame of Anor's modes, Telepathy, trigger order; a passive opponent
             green.clear();
             green.put(switch (rig) {
@@ -324,7 +324,7 @@ public final class ForgeMtgaMain {
                 case "unlesssac", "duress" -> "Swamp";      // 2026-12-05 reports: unless-sacrifice choice, Tablet of Discovery, Duress, damage assignment
                 case "tablet" -> "Mountain";
                 case "dmgassign" -> "Forest";
-                case "anor" -> "Mountain";
+                case "anor", "flunkies" -> "Mountain";      // flunkies: Mogg Flunkies can't attack alone (2026-12-06 report)
                 default -> "Island";
             }, 40);
             red.clear();

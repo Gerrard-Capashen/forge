@@ -44,26 +44,79 @@ public final class AiDecks {
      */
     public static Choice brawl(Predicate<String> onClient) { return commander(onClient, "Brawl"); }
 
-    /** The same for a format named {@code label} (Brawl, Commander): only the deck's name differs. */
+    /**
+     * The same for a format named {@code label} (Brawl, Commander): the commander and the cards it is built from are drawn from
+     * {@code onClient} up front, so one deck is built (Forge's generic Commander generator draws from every card Forge has: against
+     * Brawl's Arena-only pool a third of each deck was missing, and 60 such decks took long enough for the client to give up on joining).
+     */
     public static Choice commander(Predicate<String> onClient, String label) {
+        boolean brawl = !forge.mtga.fd.ForgeFormats.COMMANDER.equals(label);
+        java.util.function.Predicate<forge.card.CardRules> aiCanPlay = forge.deck.generation.DeckGeneratorBase.AI_CAN_PLAY;
+        List<PaperCard> pool = new ArrayList<>();
+        for (PaperCard pc : forge.model.FModel.getMagicDb().getCommonCards().getUniqueCards()) {
+            if (onClient.test(pc.getName()) && aiCanPlay.test(pc.getRules())) pool.add(pc);
+        }
+        List<PaperCard> leaders = new ArrayList<>();
+        for (PaperCard pc : pool) if (brawl ? pc.getRules().canBeBrawlCommander() : pc.getRules().canBeCommander()) leaders.add(pc);
+        if (leaders.isEmpty()) throw new IllegalStateException("no " + label + " commander the client can show");
+        forge.deck.DeckFormat format = forge.deck.DeckFormat.Commander;      // 99 cards + the commander (Forge's Brawl format is 59 + 1)
         Choice best = null;
         int bestMissing = Integer.MAX_VALUE;
-        for (int i = 0; i < 60 && bestMissing > 6; i++) {
-            Deck d = DeckgenUtil.generateCommanderDeck(true, forge.game.GameType.Commander);
-            List<PaperCard> commanders = d.getCommanders();
-            if (commanders.size() != 1 || !commanders.get(0).getRules().canBeBrawlCommander() || !onClient.test(commanders.get(0).getName())) continue;
-            Map<String, Integer> cards = mainCards(d);
-            if (cards.values().stream().mapToInt(Integer::intValue).sum() != 99) continue;
+        for (int i = 0; i < 5 && bestMissing > 0; i++) {
+            PaperCard leader = leaders.get(RND.nextInt(leaders.size()));
+            forge.card.ColorSet identity = leader.getRules().getColorIdentity();
+            java.util.function.Predicate<forge.card.CardRules> colors = new forge.deck.generation.DeckGeneratorBase.MatchColorIdentity(identity)
+                    .or(forge.deck.generation.DeckGeneratorBase.COLORLESS_CARDS);
+            List<PaperCard> candidates = new ArrayList<>();
+            for (PaperCard pc : pool) if (pc != leader && !pc.getName().equals(leader.getName()) && colors.test(pc.getRules())) candidates.add(pc);
+            java.util.Collections.shuffle(candidates, RND);
+            if (candidates.size() > 400) candidates = new ArrayList<>(candidates.subList(0, 400));
+            Map<String, Integer> cards;
+            try {
+                forge.gamemodes.limited.CardThemedCommanderDeckBuilder gen = new forge.gamemodes.limited.CardThemedCommanderDeckBuilder(leader, null, candidates, true, format);
+                gen.setSingleton(true);
+                Deck d = new Deck();
+                d.getMain().addAll(gen.getDeck(format.getMainRange().getMaximum(), true));
+                cards = mainCards(d);
+            } catch (RuntimeException e) {
+                System.out.println("[mtga] AI " + label + " deck around " + leader.getName() + " failed: " + e);
+                continue;
+            }
+            int total = cards.values().stream().mapToInt(Integer::intValue).sum();
+            if (total != 99) {      // the builder fills up with basic lands; trim or pad to exactly 99
+                cards = fitTo99(cards, identity);
+                if (cards == null) continue;
+            }
             int missing = 0;
             for (Map.Entry<String, Integer> e : cards.entrySet()) if (!onClient.test(e.getKey())) missing += e.getValue();
             if (missing < bestMissing) {
                 bestMissing = missing;
-                best = new Choice(commanders.get(0).getName() + " (" + label + ")", cards, null, List.of(commanders.get(0).getName()));
+                best = new Choice(leader.getName() + " (" + label + ")", cards, null, List.of(leader.getName()));
             }
         }
         if (best == null) throw new IllegalStateException("no " + label + " deck the client can show");
         if (bestMissing > 0) System.out.println("[mtga] AI " + label + " deck " + best.name() + ": " + bestMissing + " cards not on the client -> basic lands");
         return new Choice(best.name(), replaceMissing(best.cards(), onClient), null, best.commanders());
+    }
+
+    /** A commander deck's main cards at exactly 99: basic lands of the commander's colors added or taken away; null if that can't be done. */
+    private static Map<String, Integer> fitTo99(Map<String, Integer> cards, forge.card.ColorSet identity) {
+        Map<String, Integer> out = new LinkedHashMap<>(cards);
+        int total = out.values().stream().mapToInt(Integer::intValue).sum();
+        List<String> basics = new ArrayList<>();
+        String[] names = {"Plains", "Island", "Swamp", "Mountain", "Forest"};
+        byte[] masks = forge.card.mana.ManaAtom.MANACOLORS;      // W U B R G, in the order of names
+        for (int i = 0; i < names.length; i++) if (identity.hasAnyColor(masks[i])) basics.add(names[i]);
+        if (basics.isEmpty()) basics.add("Wastes");
+        for (int i = 0; total < 99; i++, total++) out.merge(basics.get(i % basics.size()), 1, Integer::sum);
+        while (total > 99) {
+            String cut = null;
+            for (String b : names) if (out.getOrDefault(b, 0) > 0 && (cut == null || out.get(b) > out.get(cut))) cut = b;
+            if (cut == null) return null;
+            if (out.merge(cut, -1, Integer::sum) == 0) out.remove(cut);
+            total--;
+        }
+        return out;
     }
 
     public static Choice pick(String spec) {

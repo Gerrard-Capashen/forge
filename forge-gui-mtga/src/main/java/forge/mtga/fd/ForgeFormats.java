@@ -245,6 +245,13 @@ public final class ForgeFormats {
                     .setSideBoardQuota(Quota.newBuilder().setMin(0).setMax(s.sideMax()))
                     .setUseRebalancedCards(s.rebalanced());
             if (s.singleton()) f.setCardCountRestrictionInternal(1);   // CardCountRule.Singleton
+            if (DRAFT_DECK.equals(s.name())) {      // (Limited, a draft-type format, has no copy limit of its own)
+                // a drafted deck: any number of copies, as in Limited. A constructed-type format caps each card at 4 over main deck and
+                // sideboard together, which a drafted pool (the sideboard is the rest of it) easily breaks. The deck builder reads
+                // CardCountRule.UnrestrictedCardCounts, the deck validator a per-rarity quota above 4 for every rarity.
+                f.setCardCountRestrictionInternal(2);
+                for (int rarity = 0; rarity <= 4; rarity++) f.putRarityPerCardQuotasInternal(rarity, Quota.newBuilder().setMin(0).setMax(250).build());
+            }
             if (s.commandMax() > 0) {
                 f.setCommandZoneQuota(Quota.newBuilder().setMin(s.commandMin()).setMax(s.commandMax()))
                         .setSideboardBehaviorInternal(1);   // FormatSideboardBehavior.CompanionOnly
@@ -298,7 +305,7 @@ public final class ForgeFormats {
             boolean unlimited = pc != null && (pc.getRules().getType().isBasicLand()
                     || pc.getRules().getOracleText().contains("A deck can have any number of cards named"));
             if (!unlimited && spec.singleton() && e.getValue() > 1) return "more than one copy of " + e.getKey() + " in a " + spec.name() + " deck";
-            if (!unlimited && e.getValue() > 4) return "more than 4 copies of " + e.getKey();
+            if (!unlimited && !unlimitedCopies(spec) && e.getValue() > 4) return "more than 4 copies of " + e.getKey();
             if (e.getValue() > 1 && restricted(spec).contains(e.getKey())) return e.getKey() + " is restricted in " + spec.name() + " (one copy)";
         }
         if (total < spec.mainMin()) return "a " + spec.name() + " deck needs at least " + spec.mainMin() + " cards (this one has " + total + ")";
@@ -323,6 +330,9 @@ public final class ForgeFormats {
         }
         return null;
     }
+
+    /** Drafted decks (the 40-card formats) take any number of copies of a card, as Limited does. */
+    static boolean unlimitedCopies(Spec spec) { return DRAFT_DECK.equals(spec.name()) || LIMITED.equals(spec.name()); }
 
     private final Map<String, Set<String>> restrictedByFormat = new HashMap<>();
 
