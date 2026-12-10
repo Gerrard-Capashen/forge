@@ -312,6 +312,7 @@ public final class FrontDoor {
         // No store offline (MercGetStoreStatusV2 says StoreEnabled=false, which keeps the Store tab locked), but the client also builds
         // the cosmetic catalogues (profile pickers, deck cosmetics, emotes) from this call: answer it with every listing type EMPTY.
         on("MercGetSkusAndListings", (s, r) -> {
+            if (r.any() != null) return skusAndListings(unpack(r, GetSkusAndListingsReq.class));      // the December 2026 client
             JsonObject versions = new JsonObject(), listings = new JsonObject();
             for (String t : new String[] {"Card", "Pet", "ArtStyle", "Avatar", "Sleeve", "Booster", "SetMastery", "Bundle", "Sale", "Economic",
                     "Emote", "PreconDeck", "PrizeWall"}) {
@@ -1547,6 +1548,27 @@ public final class FrontDoor {
     }
 
     private static <T extends Message> T unpack(Req r, Class<T> type) throws Exception { return r.any().unpack(type); }
+
+    /** The catalogue version every store answer carries: the client keeps what it got for it and asks again with it. */
+    static final String STORE_VERSION = "1";
+
+    /**
+     * MercGetSkusAndListings as protobuf (the December 2026 client; before it was JSON): every listing type empty. The client checks the
+     * contract (GetSkusAndListingsConversions.ValidateContract): one result per requested listing type; a hash that differs from the
+     * requested one comes with its collection (here empty), an unchanged one without; the same for the SKUs.
+     */
+    static GetSkusAndListingsResponse skusAndListings(GetSkusAndListingsReq req) {
+        GetSkusAndListingsResponse.Builder b = GetSkusAndListingsResponse.newBuilder().setSkusCacheVersionHash(STORE_VERSION);
+        if (!STORE_VERSION.equals(req.getSkusCacheVersionHash())) b.setSkus(SkuCollection.getDefaultInstance());
+        java.util.Set<Integer> seen = new java.util.HashSet<>();
+        for (ListingCacheVersion v : req.getListingCacheVersionsList()) {
+            if (!seen.add(v.getListingTypeInternal())) continue;
+            ListingResult.Builder l = ListingResult.newBuilder().setListingTypeInternal(v.getListingTypeInternal()).setCacheVersionHash(STORE_VERSION);
+            if (!STORE_VERSION.equals(v.getCacheVersionHash())) l.setListings(ListingCollection.getDefaultInstance());
+            b.addListingResults(l);
+        }
+        return b.build();
+    }
 
     // ---- collection: every collectible printing Forge can play, x4 ----------------------------------------------
 
