@@ -244,7 +244,7 @@ public final class ProfileApi {
     // ---- matches ------------------------------------------------------------------------------------------------
 
     /** The player as the client should see them in a match: the profile with the deck's own cosmetics laid over it. */
-    PublicProfile forDeck(JsonObject deckSummary) {
+    public PublicProfile forDeck(JsonObject deckSummary) {
         PublicProfile me = self();
         JsonElement pc = deckSummary == null ? null : deckSummary.get("PreferredCosmetics");
         if (pc == null || !pc.isJsonObject()) return me;

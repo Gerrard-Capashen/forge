@@ -1,5 +1,7 @@
 package forge.mtga.forge;
 
+import com.google.protobuf.ByteString;
+import com.google.protobuf.UnknownFieldSet;
 import com.wizards.mtga.gre.AnnotationInfo;
 import com.wizards.mtga.gre.AnnotationType;
 import com.wizards.mtga.gre.CardColor;
@@ -49,6 +51,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.ToIntFunction;
 
 /**
@@ -67,12 +70,15 @@ import java.util.function.ToIntFunction;
  * Must be called on the Forge game thread.
  */
 public final class StateSync {
+    static final int COMMANDER_DAMAGE_FIELD = 51096;
     public static final int HUMAN_SEAT = 1, AI_SEAT = 2;
     static final int Z_REVEALED = 25, Z_COMMAND = 26, Z_STACK = 27, Z_BF = 28, Z_EXILE = 29, Z_LIMBO = 30,
             Z_REVEALED_OPP = 24, Z_PHASED_OUT = 23, Z_SIDEBOARD = 34, Z_SIDEBOARD_OPP = 44;
 
     private final Game game;
-    private final Player human, ai;
+    private final Player human;
+    private final List<Player> seatOrder;
+    private final Map<Integer, Integer> seatsByPlayerId = new LinkedHashMap<>();
     private final CardDb db;
     private final Map<String, Integer> grpByName;
     private final String matchId;
@@ -112,10 +118,10 @@ public final class StateSync {
     private record PendingAction(int stackId, int cardId, int seat, com.wizards.mtga.gre.ActionType type, int abilityGrp) { }
     private final List<PendingAction> pendingActions = new ArrayList<>();
     private Player decisionOverride;
-    private final int[] mulligans = new int[3];
+    private final int[] mulligans = new int[5];
     /** Seats whose mulligan question is outstanding: the client shows "opponent is deciding" from PlayerInfo.pendingMessageType. */
-    private final boolean[] mulliganPending = new boolean[3];
-    private final boolean[] startPending = new boolean[3];
+    private final boolean[] mulliganPending = new boolean[5];
+    private final boolean[] startPending = new boolean[5];
     private final Set<Integer> revealed = new HashSet<>();
     private final Map<String, AnnotationInfo.Builder> extraPersistent = new LinkedHashMap<>();
     private List<com.wizards.mtga.gre.Action> hypothetical = List.of();
@@ -133,6 +139,7 @@ public final class StateSync {
     public void setHypotheticalActions(List<com.wizards.mtga.gre.Action> actions) { hypothetical = actions; }
 
     private List<com.wizards.mtga.gre.ActionInfo> actionInfos(Snapshot s) {
+        if (human.hasLost()) return List.of();
         List<com.wizards.mtga.gre.ActionInfo> out = new ArrayList<>();
         int n = 0;
         for (com.wizards.mtga.gre.Action a : hypothetical) {
@@ -179,18 +186,25 @@ public final class StateSync {
      */
     public GameStateMessage.Builder matchStateDiff(com.wizards.mtga.gre.MatchState state, List<com.wizards.mtga.gre.ResultSpec> results) {
         GameStateMessage.Builder m = GameStateMessage.newBuilder().setType(GameStateType.GameStateType_Diff);
-        info.fill(m.getGameInfoBuilder(), matchId);
+        fillGameInfo(info, m.getGameInfoBuilder());
         m.getGameInfoBuilder().setStage(GameStage.GameStage_GameOver).setMatchState(state).addAllResults(results);
         m.setGameStateId(++gsId).setPrevGameStateId(gsId - 1);
         return m;
     }
 
-    public StateSync(Game game, Player human, Player ai, CardDb db, Map<String, Integer> grpByName, String matchId) {
+    public StateSync(Game game, Player human, List<Player> logicalPlayers, CardDb db, Map<String, Integer> grpByName, String matchId) {
         this.game = game;
         this.human = human;
-        this.ai = ai;
+        int viewer = logicalPlayers.indexOf(human);
+        if (viewer < 0 || logicalPlayers.size() < 2 || logicalPlayers.size() > 4
+                || new HashSet<>(logicalPlayers).size() != logicalPlayers.size())
+            throw new IllegalArgumentException("Invalid Game seat binding");
+        var order = new ArrayList<>(logicalPlayers);
+        java.util.Collections.rotate(order, -viewer);
+        seatOrder = List.copyOf(order);
+        for (int i = 0; i < seatOrder.size(); i++) seatsByPlayerId.put(seatOrder.get(i).getId(), i + 1);
         this.db = db;
-        this.grpByName = grpByName;
+        this.grpByName = new HashMap<>(grpByName);
         this.matchId = matchId;
     }
 
@@ -208,17 +222,20 @@ public final class StateSync {
 
     public int lastStateId() { return gsId; }
 
-    public static int seat(Player p, Player human) { return p == human ? HUMAN_SEAT : AI_SEAT; }
+    int seatOf(Player p) {
+        if (p == null) throw new IllegalArgumentException("A real Forge player is required");
+        Integer seat = seatsByPlayerId.get(p.getId());
+        if (seat == null) throw new IllegalArgumentException("Unmapped Forge player " + p.getId());
+        return seat;
+    }
 
-    private int seatOf(Player p) { return seat(p, human); }
-
-    public Player player(int seat) { return seat == HUMAN_SEAT ? human : seat == AI_SEAT ? ai : null; }
+    public Player player(int seat) { return isSeat(seat) ? seatOrder.get(seat - 1) : null; }
 
     private static int zoneId(ZoneType t, int seat) {
         switch (t) {
-            case Library: return seat == HUMAN_SEAT ? 31 : 41;
-            case Hand: return seat == HUMAN_SEAT ? 32 : 42;
-            case Graveyard: return seat == HUMAN_SEAT ? 33 : 43;
+            case Library: return 21 + 10 * seat;
+            case Hand: return 22 + 10 * seat;
+            case Graveyard: return 23 + 10 * seat;
             case Battlefield: return Z_BF;
             case Stack: return Z_STACK;
             case Exile: return Z_EXILE;
@@ -269,6 +286,14 @@ public final class StateSync {
         if (si.isSpell() && si.getSourceCard() != null && si.getSourceCard().isInZone(ZoneType.Stack)) return iid(si.getSourceCard());
         Integer i = iidByKey.get("s" + si.getId());
         return i == null ? 0 : i;
+    }
+
+    boolean hasVisibleStackItem(SpellAbilityStackInstance item) {
+        String key = item.isSpell() && item.getSourceCard() != null
+                ? "c" + item.getSourceCard().getId() : "s" + item.getId();
+        Integer iid = iidByKey.get(key);
+        ZoneInfo stack = sentZones.get(Z_STACK);
+        return iid != null && stack != null && stack.getObjectInstanceIdsList().contains(iid);
     }
 
     private int fresh() {
@@ -332,7 +357,9 @@ public final class StateSync {
             a.addDetails(intDetail("type", inCombatDamage() ? 1 : 2));
             earlyAnns.add(a.build());
         } else if (ev instanceof GameEventPlayerDamaged e) {
-            int seat = e.target() != null && e.target().getId() == human.getId() ? HUMAN_SEAT : AI_SEAT;
+            if (e.target() == null) return;
+            Integer seat = seatsByPlayerId.get(e.target().getId());
+            if (seat == null) return;
             int src = sourceIid(e.source());
             lifeAffector.put(seat, src);
             AnnotationInfo.Builder a = ann(AnnotationType.AnnotationType_DamageDealt, src, seat);
@@ -503,11 +530,64 @@ public final class StateSync {
 
     private final Set<Integer> sentTokens = new HashSet<>();
     private int unstable;
+    private boolean spectating;
+    private boolean spectatorsEnabled;
+    private final Map<Integer, List<Integer>> spectatorLibrarySlots = new HashMap<>();
+
+    void enableSpectators() { spectatorsEnabled = true; }
+
+    private void prepareSpectatorProjection() {
+        if (!human.hasLost()) return;
+        if (spectatorsEnabled && !spectating) {
+            spectating = true;
+            Set<Integer> libraries = new HashSet<>();
+            for (int seat = 1; seat <= seatOrder.size(); seat++) libraries.add(zoneId(ZoneType.Library, seat));
+            zoneByKey.entrySet().removeIf(entry -> {
+                if (!libraries.contains(entry.getValue())) return false;
+                forgeByIid.remove(iidByKey.remove(entry.getKey()));
+                return true;
+            });
+        }
+        revealed.clear();
+        revealedCards.removeIf(reveal -> !reveal.publicReveal());
+        knownCards.clear();
+        lookedTop.clear();
+    }
+
+    private void projectCommanderDamage(Player defender, PlayerInfo.Builder info) {
+        if (seatOrder.size() < 3 || !game.getRules().hasAppliedVariant(forge.game.GameType.Commander)) return;
+
+        // The original roster includes defeated players. Forge keeps their commander references and damage maps.
+        Map<Integer, Card> commanders = new TreeMap<>();
+        for (Player owner : seatOrder) {
+            for (Card commander : owner.getCommanders()) commanders.put(commander.getId(), commander);
+        }
+        // Include a historical entry even if a commander designation has since changed.
+        for (var entry : defender.getCommanderDamage()) {
+            Card commander = entry.getKey();
+            commanders.putIfAbsent(commander.getId(), commander);
+        }
+
+        var row = UnknownFieldSet.Field.newBuilder();
+        for (Card commander : commanders.values()) {
+            int origin = seatOf(commander.getOwner());
+            if (!isSeat(origin)) continue;
+            var entry = UnknownFieldSet.newBuilder().mergeVarintField(1, origin)
+                    .mergeVarintField(2, commander.getId())
+                    .mergeLengthDelimitedField(3, ByteString.copyFromUtf8(commander.getRules().getName()))
+                    .mergeVarintField(4, defender.getCommanderDamage(commander)).build();
+            row.addLengthDelimited(entry.toByteString());
+        }
+        // The whole row is replaced whenever the existing PlayerInfo diff sends it, including an empty row.
+        var payload = UnknownFieldSet.newBuilder().addField(1, row.build()).build().toByteString();
+        info.mergeUnknownFields(UnknownFieldSet.newBuilder().mergeLengthDelimitedField(COMMANDER_DAMAGE_FIELD, payload).build());
+    }
 
     private Snapshot snapshot() {
+        prepareSpectatorProjection();
         Snapshot s = new Snapshot();
-        for (int seat : new int[] {HUMAN_SEAT, AI_SEAT}) {
-            Player p = seat == HUMAN_SEAT ? human : ai;
+        for (int seat = 1; seat <= seatOrder.size(); seat++) {
+            Player p = player(seat);
             addZone(s, ZoneType.Library, seat, p.getCardsIn(ZoneType.Library));
             addZone(s, ZoneType.Hand, seat, p.getCardsIn(ZoneType.Hand));
             addZone(s, ZoneType.Graveyard, seat, p.getCardsIn(ZoneType.Graveyard));
@@ -519,8 +599,9 @@ public final class StateSync {
                     .setControllerType(ControllerType.ControllerType_Player)
                     .setMulliganCount(mulligans[seat])
                     .setTurnNumber(p.getTurn());
-            if (mulliganPending[seat]) pi.setPendingMessageType(com.wizards.mtga.gre.ClientMessageType.ClientMessageType_MulliganResp);
-            else if (startPending[seat]) pi.setPendingMessageType(com.wizards.mtga.gre.ClientMessageType.ClientMessageType_ChooseStartingPlayerResp);
+            projectCommanderDamage(p, pi);
+            if (!p.hasLost() && mulliganPending[seat]) pi.setPendingMessageType(com.wizards.mtga.gre.ClientMessageType.ClientMessageType_MulliganResp);
+            else if (!p.hasLost() && startPending[seat]) pi.setPendingMessageType(com.wizards.mtga.gre.ClientMessageType.ClientMessageType_ChooseStartingPlayerResp);
             for (PoolMana pm : pool(p)) {
                 Card src = pm.mana().getSourceCard();
                 pi.addManaPool(com.wizards.mtga.gre.ManaInfo.newBuilder().setManaId(pm.id()).setColor(manaColor(pm.mana().getColor())).setCount(1)
@@ -553,7 +634,7 @@ public final class StateSync {
         List<Card> exile = new ArrayList<>(game.getCardsIn(ZoneType.Exile));
         // Wish ("you may play a card you own from outside the game this turn"): the client draws no sideboard card except a companion,
         // so the cards the player may play from there are shown as exiled ones, which it keeps next to the hand while they have an action
-        for (Card c : human.getCardsIn(ZoneType.Sideboard)) if (!c.mayPlay(human).isEmpty() && !revealed.contains(c.getId())) exile.add(c);
+        for (Card c : human.getCardsIn(ZoneType.Sideboard)) if (!human.hasLost() && (!c.mayPlay(human).isEmpty() && !revealed.contains(c.getId()))) exile.add(c);
         addZone(s, ZoneType.Exile, 0, exile);
         findCompanions();
         List<Card> command = new ArrayList<>();
@@ -561,7 +642,7 @@ public final class StateSync {
         lingerScheme(command);
         addZone(s, ZoneType.Command, 0, command);
         // the client marks a commander by a designation on the card (it keeps it at the command zone's front, shows the tax)
-        for (Player p : new Player[] {human, ai}) {
+        for (Player p : seatOrder) {
             for (Card c : p.getCommanders()) {
                 ZoneType z = c.getZone() == null ? null : c.getZone().getZoneType();
                 if (z != ZoneType.Command && z != ZoneType.Battlefield && z != ZoneType.Stack && z != ZoneType.Graveyard && z != ZoneType.Exile) continue;
@@ -590,16 +671,25 @@ public final class StateSync {
         long now = System.currentTimeMillis();
         revealedCards.removeIf(r -> r.until() < now || r.card().getGame() != game);
         announceReveals.removeIf(id -> revealedCards.stream().noneMatch(r -> r.iid() == id));
+        Map<Integer, ZoneInfo.Builder> revealZones = new LinkedHashMap<>();
         ZoneInfo.Builder revealedMine = ZoneInfo.newBuilder().setZoneId(Z_REVEALED).setType(com.wizards.mtga.gre.ZoneType.ZoneType_Revealed)
                 .setVisibility(Visibility.Visibility_Public).setOwnerSeatId(HUMAN_SEAT);
         ZoneInfo.Builder revealedTheirs = ZoneInfo.newBuilder().setZoneId(Z_REVEALED_OPP).setType(com.wizards.mtga.gre.ZoneType.ZoneType_Revealed)
                 .setVisibility(Visibility.Visibility_Public).setOwnerSeatId(AI_SEAT);
+        revealZones.put(Z_REVEALED, revealedMine);
+        revealZones.put(Z_REVEALED_OPP, revealedTheirs);
+        for (int seat = 3; seat <= seatOrder.size(); seat++) {
+            int id = revealZoneId(seat);
+            revealZones.put(id, ZoneInfo.newBuilder().setZoneId(id)
+                    .setType(com.wizards.mtga.gre.ZoneType.ZoneType_Revealed)
+                    .setVisibility(Visibility.Visibility_Public).setOwnerSeatId(seat));
+        }
         for (Revealed r : revealedCards) {
             int zid = revealedZone(r.card());
             GameObjectInfo.Builder o = objectInfo(s, r.card(), r.iid(), zid, ZoneType.Exile, false).toBuilder()
                     .setType(GameObjectType.GameObjectType_RevealedCard).setVisibility(Visibility.Visibility_Public).clearViewers();
             s.objs.put(r.iid(), o.build());
-            (zid == Z_REVEALED ? revealedMine : revealedTheirs).addObjectInstanceIds(r.iid());
+            revealZones.get(zid).addObjectInstanceIds(r.iid());
         }
         Set<Integer> stillKnown = new HashSet<>();
         for (Integer id : new ArrayList<>(knownCards)) {
@@ -614,13 +704,12 @@ public final class StateSync {
                     .setType(GameObjectType.GameObjectType_RevealedCard).setVisibility(Visibility.Visibility_Public).clearViewers().build());
         }
         knownIid.keySet().retainAll(stillKnown);
-        s.zones.put(Z_REVEALED, revealedMine.build());
+        revealZones.forEach((id, zone) -> s.zones.put(id, zone.build()));
         // zones the client looks up unconditionally (LocalSideboard in library searches, OpponentRevealed, PhasedOut)
-        s.zones.put(Z_REVEALED_OPP, revealedTheirs.build());
         addPhasedOut(s);
         // a companion is revealed information: both seats see the card in its owner's sideboard zone (the client draws it by that player's hand)
-        for (Player p : new Player[] {human, ai}) {
-            int zid = seatOf(p) == HUMAN_SEAT ? Z_SIDEBOARD : Z_SIDEBOARD_OPP;
+        for (Player p : seatOrder) {
+            int zid = 24 + 10 * seatOf(p);
             ZoneInfo.Builder sideboard = ZoneInfo.newBuilder().setZoneId(zid).setType(com.wizards.mtga.gre.ZoneType.ZoneType_Sideboard)
                     .setVisibility(Visibility.Visibility_Public).setOwnerSeatId(seatOf(p));
             // a card from outside the game being chosen (Burning Wish, Learn): the owner sees it in the selection browser
@@ -646,7 +735,7 @@ public final class StateSync {
             }
             s.zones.put(zid, sideboard.build());
         }
-        for (Player p : new Player[] {human, ai}) {       // the designation names the card even once it is in the hand
+        for (Player p : seatOrder) {       // the designation names the card even once it is in the hand
             Card c = companionOf.get(p);
             if (c == null) continue;
             s.persistent.put("companion:" + seatOf(p), AnnotationInfo.newBuilder().setAffectorId(seatOf(p)).addAffectedIds(seatOf(p))
@@ -665,7 +754,7 @@ public final class StateSync {
 
     private static final long REVEAL_MS = 3500;
 
-    private record Revealed(Card card, int iid, int sourceZone, long until) { }
+    private record Revealed(Card card, int iid, int sourceZone, long until, boolean publicReveal) { }
 
     private final List<Revealed> revealedCards = new ArrayList<>();
     private final List<Integer> announceReveals = new ArrayList<>();      // iids whose CardRevealed annotation has not gone out yet
@@ -683,7 +772,8 @@ public final class StateSync {
         CardCollectionView lib = c.getOwner().getCardsIn(ZoneType.Library);
         if (lib.isEmpty() || lib.get(0).getId() != c.getId()) return false;
         // permanently revealed by an effect (Oracle of Mul Daya, Lantern of Insight: MayLookAt): shown while it is on top
-        if (knownCards.contains(c.getId())) return true;
+        if (seatOrder.size() == 2 && knownCards.contains(c.getId())) return true;
+        if (seatOrder.size() > 2) return !human.hasLost() && c.mayPlayerLook(human);
         // Forge removes and re-applies static effects while it recomputes them, so a snapshot taken in between sees no permission for a moment
         // (the card flickered hidden/shown with every diff): once seen, the card stays shown while a permanent with such a static is in play
         if (c.mayPlayerLook(human)) { lookedTop.add(c.getId()); return true; }
@@ -715,19 +805,31 @@ public final class StateSync {
 
     /** Reveals these cards (hand, library...) to this client with Arena's non-blocking mechanism; {@code revealer}: the player who reveals them. */
     public void revealNow(Iterable<Card> cards, Player revealer) {
+        if (!human.hasLost()) addReveals(cards, revealer, false);
+    }
+
+    void revealToSpectator(Iterable<Card> cards, Player revealer) {
+        if (spectatorsEnabled && human.hasLost()) addReveals(cards, revealer, true);
+    }
+
+    private void addReveals(Iterable<Card> cards, Player revealer, boolean publicReveal) {
         long until = System.currentTimeMillis() + REVEAL_MS;
         revealSourceSeat = seatOf(revealer);
         for (Card c : cards) {
             int src = c.isInZone(ZoneType.Hand) ? zoneId(ZoneType.Hand, seatOf(c.getOwner())) : c.isInZone(ZoneType.Library) ? zoneId(ZoneType.Library, seatOf(c.getOwner())) : zoneId(c.getZone().getZoneType(), seatOf(c.getOwner()));
             int iid = fresh();
             usedIids.add(iid);
-            revealedCards.add(new Revealed(c, iid, src, until));
+            revealedCards.add(new Revealed(c, iid, src, until, publicReveal));
             announceReveals.add(iid);
-            knownCards.add(c.getId());
+            if (!publicReveal) knownCards.add(c.getId());
         }
     }
 
-    private int revealedZone(Card c) { return seatOf(c.getOwner()) == HUMAN_SEAT ? Z_REVEALED : Z_REVEALED_OPP; }
+    private static int revealZoneId(int seat) {
+        return seat == 1 ? Z_REVEALED : seat == 2 ? Z_REVEALED_OPP : 25 + 10 * seat;
+    }
+
+    private int revealedZone(Card c) { return revealZoneId(seatOf(c.getOwner())); }
 
     // ---- companions ----------------------------------------------------------------------------------------------
     // A companion waits in the player's command zone in Forge. Arena keeps it in the player's Sideboard zone, marks the player with a
@@ -743,7 +845,7 @@ public final class StateSync {
 
     /** Remembers each player's companion once it shows up; it stays the player's companion after it went to the hand. */
     private void findCompanions() {
-        for (Player p : new Player[] {human, ai}) {
+        for (Player p : seatOrder) {
             Card known = companionOf.get(p);
             if (known != null && known.getGame() != game) companionOf.remove(p);
             if (companionOf.containsKey(p)) continue;
@@ -842,22 +944,43 @@ public final class StateSync {
     private void addZone(Snapshot s, ZoneType t, int seat, Iterable<Card> cards) {
         int zid = zoneId(t, seat);
         ZoneInfo.Builder z = zoneHeader(t, seat, zid);
-        boolean controlled = t == ZoneType.Hand && seat != HUMAN_SEAT && ai.isControlled() && ai.getControllingPlayer() == human;      // this seat plays the opponent's turn: its hand is open to us
+        if (spectating && t == ZoneType.Library) {
+            // Library backs represent a count. These instance IDs never identify Forge cards.
+            var slots = spectatorLibrarySlots.computeIfAbsent(zid, ignored -> new ArrayList<>());
+            int position = 0;
+            for (Card card : cards) {
+                if (position == slots.size()) slots.add(fresh());
+                int iid = slots.get(position++);
+                z.addObjectInstanceIds(iid);
+                var object = card.isPubliclyRevealed() ? objectInfo(s, card, iid, zid, t, false).toBuilder()
+                        .setVisibility(Visibility.Visibility_Public).clearViewers() :
+                        GameObjectInfo.newBuilder().setInstanceId(iid).setZoneId(zid)
+                        .setType(GameObjectType.GameObjectType_Card).setOwnerSeatId(seat).setControllerSeatId(seat)
+                        .setVisibility(Visibility.Visibility_Hidden);
+                s.objs.put(iid, object.build());
+            }
+            s.zones.put(zid, z.build());
+            return;
+        }
+        boolean controlled = !human.hasLost() && t == ZoneType.Hand && seat != HUMAN_SEAT && player(seat).isControlled() && player(seat).getControllingPlayer() == human;      // this seat plays the opponent's turn: its hand is open to us
         if (controlled) z.addViewers(HUMAN_SEAT);
-        boolean hidden = (t == ZoneType.Library) || (t == ZoneType.Hand && seat != HUMAN_SEAT && !controlled);
+        boolean hidden = (t == ZoneType.Hand && human.hasLost()) || (t == ZoneType.Library) || (t == ZoneType.Hand && seat != HUMAN_SEAT && !controlled);
         for (Card c : cards) {
             if (c.isImmutable() && !(c.isEmblem() && grpIdOf(c) != 0)) continue;       // Forge effect cards have no client representation; emblems do (built from the card that made them)
             if ((c.getType().isScheme() || c.getType().isVanguard()) && grpIdOf(c) == 0) continue;       // a scheme / avatar the client has no row for (card DB built before Archenemy / Momir)
             int iid = track(s, c, zid);
             z.addObjectInstanceIds(iid);
-            // "Your opponents play with their hands revealed" (Telepathy, MayLookAt on their hand): the card is known, shown face-up in their hand
-            // like a revealed one (a RevealedCard object over the hidden card)
-            if (hidden && t == ZoneType.Hand && c.mayPlayerLook(human) && revealsHand(c)) knownCards.add(c.getId());
-            // a known card of the opponent's hand (Duress, Thoughtseize, Telepathy) is shown as itself, not only as a RevealedCard object: the client
-            // stamps a RevealedCard on any face-down card of that hand, and when a known card left the hand its stamp moved to another face-down
-            // card (often the one just drawn), so later draws looked revealed. A face-up hand object keeps the stamp off the hidden cards
-            boolean knownInHand = hidden && t == ZoneType.Hand && knownCards.contains(c.getId());
-            s.objs.put(iid, objectInfo(s, c, iid, zid, t, hidden && !revealed.contains(c.getId()) && !keptRevealed(c) && !knownInHand));
+            boolean privateFace = spectating && t == ZoneType.Exile && c.isFaceDown();
+            boolean publiclyRevealed = spectating && t == ZoneType.Hand && c.isPubliclyRevealed();
+            boolean opponentHand = !human.hasLost() && hidden && t == ZoneType.Hand;
+            if (opponentHand && c.mayPlayerLook(human) && revealsHand(c)) knownCards.add(c.getId());
+            // Show known cards on their own hand object, so Arena cannot stamp the reveal on the next draw.
+            boolean knownInHand = opponentHand && knownCards.contains(c.getId());
+            var object = objectInfo(s, c, iid, zid, t,
+                    privateFace || hidden && !publiclyRevealed
+                    && (human.hasLost() || !revealed.contains(c.getId()) && !keptRevealed(c) && !knownInHand));
+            s.objs.put(iid, publiclyRevealed ? object.toBuilder()
+                    .setVisibility(Visibility.Visibility_Public).clearViewers().build() : object);
             if (t == ZoneType.Battlefield && c.isRoom()) addRoomHalves(s, z, c, iid, zid);
             if (t == ZoneType.Battlefield && c.hasMergedCard()) addMutationChildren(s, c, iid);
         }
@@ -1141,7 +1264,9 @@ public final class StateSync {
         o.setVisibility(priv ? Visibility.Visibility_Private : Visibility.Visibility_Public);
         if (t == ZoneType.Hand) {
             o.addViewers(owner);
-            if (owner != HUMAN_SEAT && ((ai.isControlled() && ai.getControllingPlayer() == human) || knownCards.contains(c.getId()))) o.addViewers(HUMAN_SEAT);
+            if (!human.hasLost() && owner != HUMAN_SEAT
+                    && ((player(owner).isControlled() && player(owner).getControllingPlayer() == human)
+                    || knownCards.contains(c.getId()))) o.addViewers(HUMAN_SEAT);
         } else if (t == ZoneType.Library) o.addViewers(HUMAN_SEAT);
         // a face-down card in exile is described by its face-up side (the face-down state is a blank card)
         forge.card.CardTypeView shownType = exiledFaceDown ? c.getState(forge.card.CardStateName.Original).getType() : c.getType();
@@ -1208,7 +1333,7 @@ public final class StateSync {
             if (game.getCombat() != null && c.isAttacking()) {
                 o.setAttackState(com.wizards.mtga.gre.AttackState.AttackState_Attacking);
                 forge.game.GameEntity def = game.getCombat().getDefenderByAttacker(c);
-                int target = def instanceof Player dp ? seatOf(dp) : def instanceof Card dc ? idIn(s, dc) : seatOf(c.getController()) == HUMAN_SEAT ? AI_SEAT : HUMAN_SEAT;
+                int target = def instanceof Player dp ? seatOf(dp) : def instanceof Card dc ? idIn(s, dc) : 0;
                 o.getAttackInfoBuilder().setTargetId(target);
                 // the client spaces the blockers, draws the combat line and highlights from the attacker's ordered blockers
                 for (Card b : game.getCombat().getBlockers(c)) {
@@ -1511,15 +1636,22 @@ public final class StateSync {
         Player active = ph.getPlayerTurn();
         Player prio = ph.getPriorityPlayer();
         t.setTurnNumber(Math.max(0, ph.getTurn()));
-        t.setActivePlayer(active == null ? HUMAN_SEAT : seatOf(active));
+        t.setActivePlayer(active == null ? (spectating ? 0 : HUMAN_SEAT) : spectatorsEnabled && active.hasLost() ? 0 : seatOf(active));
         if (pt != null) {
-            t.setPriorityPlayer(prio == null ? t.getActivePlayer() : seatOf(prio));
+            t.setPriorityPlayer(prio == null ? t.getActivePlayer() : spectatorsEnabled && prio.hasLost() ? 0 : seatOf(prio));
             t.setPhase(phaseOf(pt)).setStep(stepOf(pt));
             PhaseType next = nextShownPhase(pt);
             t.setNextPhase(phaseOf(next)).setNextStep(stepOf(next));
         }
         Player decider = decisionOverride != null ? decisionOverride : prio;
-        t.setDecisionPlayer(decider == null ? t.getActivePlayer() : seatOf(decider));
+        t.setDecisionPlayer(decider == null ? t.getActivePlayer() : spectatorsEnabled && decider.hasLost() ? 0 : seatOf(decider));
+        if (game.getRules().hasAppliedVariant(forge.game.GameType.Commander)) {
+            Player nextTurn = ph.getNextTurnForDisplay();
+            // ForgeBridge consumes this optional extension. Native Arena keeps the original turn fields.
+            if (nextTurn != null) t.mergeUnknownFields(com.google.protobuf.UnknownFieldSet.newBuilder()
+                    .addField(51094, com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(seatOf(nextTurn)).build())
+                    .build());
+        }
         return t.build();
     }
 
@@ -1529,10 +1661,12 @@ public final class StateSync {
         Snapshot s = snapshot();
         GameStateMessage.Builder m = GameStateMessage.newBuilder().setType(GameStateType.GameStateType_Full)
                 .setGameStateId(++gsId);
-        info.fill(m.getGameInfoBuilder(), matchId);
+        fillGameInfo(info, m.getGameInfoBuilder());
+        if (game.getAge() == forge.game.GameStage.Play) m.getGameInfoBuilder().setStage(GameStage.GameStage_Play);
         m.getGameInfoBuilder().addAllResults(playedResults);
-        for (int seat : new int[] {HUMAN_SEAT, AI_SEAT}) {
-            m.addTeams(TeamInfo.newBuilder().setId(seat).addPlayerIds(seat).setStatus(TeamStatus.TeamStatus_InGame));
+        for (int seat = 1; seat <= seatOrder.size(); seat++) {
+            m.addTeams(TeamInfo.newBuilder().setId(seat).addPlayerIds(seat).setStatus(seatOrder.size() > 2 && player(seat).hasLost()
+                    ? TeamStatus.TeamStatus_PendingLoss : TeamStatus.TeamStatus_InGame));
         }
         m.addAllPlayers(s.players.values());
         m.setTurnInfo(s.turn);
@@ -1540,6 +1674,7 @@ public final class StateSync {
         m.addAllGameObjects(s.objs.values());
         sentActions = actionInfos(s);
         m.addAllActions(sentActions);
+        sentPersistent.clear();
         for (Map.Entry<String, AnnotationInfo.Builder> e : s.persistent.entrySet()) {
             AnnotationInfo a = e.getValue().setId(++annId).build();
             sentPersistent.put(e.getKey(), a);
@@ -1567,11 +1702,15 @@ public final class StateSync {
      * while a card is between zones (Forge fires events mid-move); request-time diffs are always sent.
      */
     public GameStateMessage.Builder diff(boolean playStage, boolean force) {
+        return diff(playStage, force, false);
+    }
+
+    GameStateMessage.Builder diff(boolean playStage, boolean force, boolean advanceState) {
         Snapshot s = snapshot();
         if (!force && inTransit(s) && ++unstable < 50) return null;
         unstable = 0;
         GameStateMessage.Builder m = GameStateMessage.newBuilder().setType(GameStateType.GameStateType_Diff);
-        boolean changed = playStage || pendingResults != null || !earlyAnns.isEmpty() || !lateAnns.isEmpty() || !announceReveals.isEmpty();
+        boolean changed = advanceState || playStage || pendingResults != null || !earlyAnns.isEmpty() || !lateAnns.isEmpty() || !announceReveals.isEmpty();
         // The client replaces its GameInfo with whatever a diff carries (MatchManager reads MatchState, format, variant
         // from it), so a diff's GameInfo is always complete: a bare {stage=Play} reset MatchState to None, which hid
         // the Concede button for the whole game.
@@ -1580,12 +1719,12 @@ public final class StateSync {
         // object deletions go out with the result.
         boolean gameOver = pendingResults != null;
         if (pendingResults != null) {
-            info.fill(m.getGameInfoBuilder(), matchId);
+            fillGameInfo(info, m.getGameInfoBuilder());
             m.getGameInfoBuilder().setStage(GameStage.GameStage_GameOver)
                     .setMatchState(pendingMatchState).addAllResults(pendingResults);
             pendingResults = null;
         } else if (playStage) {
-            info.fill(m.getGameInfoBuilder(), matchId);
+            fillGameInfo(info, m.getGameInfoBuilder());
             m.getGameInfoBuilder().setStage(GameStage.GameStage_Play).addAllResults(playedResults);
         }
         for (GameObjectInfo o : s.objs.values()) {
@@ -1661,6 +1800,8 @@ public final class StateSync {
             if (o.getType() == GameObjectType.GameObjectType_Ability || s.objs.containsKey(o.getInstanceId())) continue;
             Integer f = forgeByIid.get(o.getInstanceId());
             if (f == null || s.forgeIds.contains(f) || sentTokens.contains(f)) continue;
+            PlayerInfo owner = s.players.get(o.getOwnerSeatId());
+            if (spectatorsEnabled && owner != null && owner.getStatus() == PlayerStatus.PlayerStatus_PendingLoss) continue;
             Card c = card(o.getInstanceId());
             if (c != null && c.isInZone(ZoneType.Sideboard)) continue;      // a card from outside the game no longer shown: not a move in progress
             return true;
@@ -1700,7 +1841,7 @@ public final class StateSync {
         // new RevealedCard objects only serves undo); the object it names is the one with the hand as its zone
         createdReveals.retainAll(s.objs.keySet());
         for (GameObjectInfo o : s.objs.values()) {
-            if (o.getType() != GameObjectType.GameObjectType_RevealedCard || (o.getZoneId() != 42 && o.getZoneId() != 32)) continue;
+            if (o.getType() != GameObjectType.GameObjectType_RevealedCard || !privateZoneOf(o.getZoneId(), 32)) continue;
             if (createdReveals.add(o.getInstanceId())) {
                 out.add(ann(AnnotationType.AnnotationType_RevealedCardCreated, o.getInstanceId(), o.getInstanceId()).build());
             }
@@ -1713,8 +1854,8 @@ public final class StateSync {
             // (the state is still right; the client just shows them in their new zone). Only moves into a graveyard or exile:
             // cards drawn into a hand (a mulligan redraws 7) or put onto the battlefield / stack each need their ZoneTransfer,
             // or the client never learns the object and refuses actions on it.
-            boolean fromPile = ch.srcZone() == 31 || ch.srcZone() == 41 || ch.srcZone() == 33 || ch.srcZone() == 43;
-            boolean toPile = ch.dstZone() == 29 || ch.dstZone() == 33 || ch.dstZone() == 43;
+            boolean fromPile = privateZoneOf(ch.srcZone(), 31) || privateZoneOf(ch.srcZone(), 33);
+            boolean toPile = ch.dstZone() == Z_EXILE || privateZoneOf(ch.dstZone(), 33);
             long pair = ((long) ch.srcZone() << 32) | (ch.dstZone() & 0xffffffffL);
             if (fromPile && toPile && animated.merge(pair, 1, Integer::sum) > MASS_MOVE_ANIMATED) {
                 categoryHint.remove(ch.card().getId());
@@ -1809,7 +1950,7 @@ public final class StateSync {
         return false;
     }
 
-    private static boolean isSeat(int id) { return id == HUMAN_SEAT || id == AI_SEAT; }
+    private boolean isSeat(int id) { return id >= 1 && id <= seatOrder.size(); }
 
     private void counterDelta(List<AnnotationInfo> out, int iid, int type, int delta) {
         if (delta == 0) return;
@@ -1851,9 +1992,13 @@ public final class StateSync {
         return KeyValuePairInfo.newBuilder().setKey(key).setType(KeyValuePairValueType.KeyValuePairValueType_int32).addValueInt32(v);
     }
 
+    private static boolean privateZoneOf(int zone, int first) {
+        return zone >= first && zone <= first + 30 && (zone - first) % 10 == 0;
+    }
+
     private static String categoryOf(int src, int dst, GameObjectInfo o) {
-        boolean fromLib = src == 31 || src == 41, fromHand = src == 32 || src == 42, fromGy = src == 33 || src == 43;
-        boolean toGy = dst == 33 || dst == 43, toHand = dst == 32 || dst == 42, toLib = dst == 31 || dst == 41;
+        boolean fromLib = privateZoneOf(src, 31), fromHand = privateZoneOf(src, 32), fromGy = privateZoneOf(src, 33);
+        boolean toGy = privateZoneOf(dst, 33), toHand = privateZoneOf(dst, 32), toLib = privateZoneOf(dst, 31);
         boolean land = o != null && o.getCardTypesList().contains(CardType.CardType_Land);
         if (fromLib && toHand) return "Draw";
         if (fromHand && dst == Z_BF) return land ? "PlayLand" : "Put";
@@ -1908,6 +2053,15 @@ public final class StateSync {
             return from == ZoneType.Graveyard || to == ZoneType.Exile || to == ZoneType.Graveyard && from != ZoneType.Stack;
         }
         return false;
+    }
+
+    int freeMulliganCount() {
+        return forge.game.mulligan.MulliganService.firstMulliganFree(game) ? 1 : 0;
+    }
+
+    private void fillGameInfo(GameInfoSupplier supplier, com.wizards.mtga.gre.GameInfo.Builder info) {
+        supplier.fill(info, matchId);
+        info.setFreeMulliganCount(freeMulliganCount());
     }
 
     /** Fills the static GameInfo block. */

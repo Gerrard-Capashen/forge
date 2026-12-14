@@ -65,6 +65,66 @@ public final class ForgeBackend implements GameBackend {
     private final String matchId;
 
     private volatile MatchSession session;
+    private HostedSeat hosted;
+    private static final ClientToGREMessage REATTACH = ClientToGREMessage.newBuilder().build();
+    private static final ClientToGREMessage HOSTED_CONCESSION = ClientToGREMessage.newBuilder()
+            .setType(ClientMessageType.ClientMessageType_ConcedeReq).build();
+    private static final ClientToGREMessage INVALIDATED_DECISION = ClientToGREMessage.newBuilder().build();
+
+    boolean defersHostedConcession() {
+        return hosted != null && castPoint != null && undoable(castPoint);
+    }
+
+    void enableHosting(HostedSeat seat) {
+        if (session != null || hosted != null || room.roster() == null)
+            throw new IllegalStateException("Hosted seats must be bound before the match starts");
+        hosted = seat;
+    }
+
+    String hostedMatchId() { return matchId; }
+
+    int hostedSeatNumber() { return index + 1; }
+
+    void requestReattach() { room.wakeHostedViews(); }
+
+    void requestDecisionStatus() { room.wakeDecisionStatus(); }
+
+    void wakeHostedView() { if (hosted != null) inbox.offer(REATTACH); }
+
+    void refreshHostedView() {
+        if (hosted != null && introSent && !human.hasLost()) hosted.resync(() -> gameState(sync.full(sync.info())));
+    }
+
+    boolean isHosted() { return hosted != null; }
+
+    boolean hasPendingHostedDecision() { return hosted != null && hosted.hasPendingDecision(); }
+
+    int publicDecisionStatus() { return hosted == null ? 0 : hosted.publicDecisionStatus(); }
+
+    void sendDecisionStatus(int[] logicalStatus) {
+        if (hosted == null || !introSent) return;
+        int projected = 0;
+        for (int offset = 0; offset < logicalStatus.length; offset++)
+            projected |= logicalStatus[(index + offset) % logicalStatus.length] << (offset * 3);
+        hosted.sendDecisionStatus(projected);
+    }
+
+    void retireHostedSeat() { if (hosted != null) hosted.terminal(); }
+
+    void closeHostedSeat() { if (hosted != null) hosted.close(); }
+
+    void publishHostedLoss() {
+        if (human.hasLost()) hosted.terminal();
+        if (introSent) sendDiff(false, false);
+    }
+
+    void hostedConcede() {
+        concedeAsked = true;
+        wakeConcede();
+        room.conceded(this);
+    }
+
+    private boolean hostedPlayerLeft() { return hosted != null && human != null && human.hasLost(); }
     private final ClientSettings settings = new ClientSettings();
     private com.wizards.mtga.gre.ProtoVersion protoVer = com.wizards.mtga.gre.ProtoVersion.forNumber(0);
     private final LinkedBlockingQueue<ClientToGREMessage> inbox = new LinkedBlockingQueue<>();
@@ -254,12 +314,12 @@ public final class ForgeBackend implements GameBackend {
     Player player() { return human; }
 
     /** An emote (or pet gesture) the opponent's client sent, passed on to this seat's client; it draws it on the opponent's side. */
-    void deliverUi(com.wizards.mtga.gre.UIMessage ui) {
+    void deliverUi(Player sender, com.wizards.mtga.gre.UIMessage ui) {
         MatchSession s = session;
-        if (s == null) return;
+        if (s == null || sync == null || sender == null) return;
         GREToClientMessage.Builder m = GREToClientMessage.newBuilder().setType(GREMessageType.GREMessageType_UIMessage)
                 .addSystemSeatIds(StateSync.HUMAN_SEAT).setGameStateId(sync == null ? 0 : sync.lastStateId());
-        m.setUiMessage(ui.toBuilder().clearSeatIds().addSeatIds(StateSync.AI_SEAT));
+        m.setUiMessage(ui.toBuilder().clearSeatIds().addSeatIds(sync.seatOf(sender)));
         s.sendGre(m);
     }
 
@@ -273,10 +333,10 @@ public final class ForgeBackend implements GameBackend {
 
     void setDeclaredCompanion(String name) { declaredCompanion = name; }
 
-    void bind(Game g, Player me, Player opp, Map<String, Integer> grpByName, StateSync.GameInfoSupplier info) {
+    void bind(Game g, Player me, List<Player> logicalPlayers, Map<String, Integer> grpByName, StateSync.GameInfoSupplier info) {
         game = g;
         human = me;
-        opponent = opp;
+        opponent = logicalPlayers.get((logicalPlayers.indexOf(me) + 1) % logicalPlayers.size());
         view = grpByName;
         // a later game of a best-of-three starts from a clean slate, but the client keeps counting message ids
         introSent = playStageSent = batching = mulliganAsked = false;
@@ -291,7 +351,8 @@ public final class ForgeBackend implements GameBackend {
         otherZoneActions.clear();
         StateSync previous = sync;
         settings.setTurnSupplier(() -> Math.max(0, game.getPhaseHandler().getTurn()));      // the client's TurnInfo.turnNumber
-        sync = new StateSync(game, human, opponent, db, grpByName, matchId);
+        sync = new StateSync(game, human, logicalPlayers, db, grpByName, matchId);
+        if (hosted != null && logicalPlayers.size() > 2) sync.enableSpectators();
         sync.setInfo(info);
         if (previous != null) sync.continueFrom(previous);
         // games 2 and 3 start with the earlier games' results: the client rebuilds its win pips from every GameInfo it gets
@@ -303,11 +364,8 @@ public final class ForgeBackend implements GameBackend {
             return host == null ? 0 : abilities.abilityId(sa, grp(host));
         });
         metrics.bind(me.getView());
-        game.subscribeToEvents(new Object() {
-            @Subscribe public void on(GameEvent ev) {
-                metrics.on(ev);
-                onGameEvent(ev);
-            }
+        if (!room.usesSharedPresentation()) game.subscribeToEvents(new Object() {
+            @Subscribe public void on(GameEvent ev) { publishGameEvent(ev); }
         });
     }
 
@@ -335,8 +393,14 @@ public final class ForgeBackend implements GameBackend {
     /** The game on the Forge side is over: report it; {@code matchOver} also ends the match, else the sideboarding that follows is {@link #sideboard}. */
     void sendGameEnd(boolean matchOver) {
         boolean draw = game.getOutcome().isDraw();
-        boolean humanWon = !draw && game.getOutcome().getWinningLobbyPlayer() == human.getLobbyPlayer();
-        gameWinners.add(draw ? 0 : humanWon ? StateSync.HUMAN_SEAT : StateSync.AI_SEAT);
+        int winnerSeat = 0;
+        if (!draw) {
+            var winner = game.getOutcome().getWinningLobbyPlayer();
+            for (int seatId = 1; sync.player(seatId) != null; seatId++) {
+                if (sync.player(seatId).getLobbyPlayer() == winner) winnerSeat = seatId;
+            }
+        }
+        gameWinners.add(winnerSeat);
         sendResults(matchOver, true, matchWinner());
         if (!matchOver) return;
         int winner = matchWinner();
@@ -348,11 +412,10 @@ public final class ForgeBackend implements GameBackend {
 
     /** Team that won the match: the one with enough game wins, else (a concession, a run of draws) the last game's winner; 0 = draw. */
     private int matchWinner() {
-        int[] wins = new int[3];
+        int[] wins = new int[5];
         for (int w : gameWinners) wins[w]++;
         int need = room.gamesToWin();
-        if (wins[StateSync.HUMAN_SEAT] >= need) return StateSync.HUMAN_SEAT;
-        if (wins[StateSync.AI_SEAT] >= need) return StateSync.AI_SEAT;
+        for (int seat = 1; sync.player(seat) != null; seat++) if (wins[seat] >= need) return seat;
         return gameWinners.isEmpty() ? 0 : gameWinners.get(gameWinners.size() - 1);
     }
 
@@ -477,10 +540,20 @@ public final class ForgeBackend implements GameBackend {
         return !chosen.isEmpty();
     }
 
-    private void onGameEvent(GameEvent ev) {
+    boolean hasVisibleStackItem(forge.game.spellability.SpellAbilityStackInstance item) {
+        return sync != null && sync.hasVisibleStackItem(item);
+    }
+
+    void publishGameEvent(GameEvent ev) {
+        metrics.on(ev);
+        if (hosted != null && human != null && human.hasLost()) hosted.terminal();
+        if (hosted != null && ev instanceof forge.game.event.GameEventTurnPhase) room.refreshHostedViews();
         room.applyConcessions();       // game thread: a concession while nobody is asked (the AI's turn) ends the game here
         if (!introSent) return;
         sync.onEvent(ev);
+        // Forge removes each departing player's objects separately. Publish the complete loss when
+        // the player is out of the active list so no observer sees a half-removed board.
+        if (hosted != null && game.getPlayers().stream().anyMatch(Player::hasLost)) return;
         if (batching && mulligans > 0 && ev instanceof forge.game.event.GameEventShuffle sh && human.getView().equals(sh.player())) {
             // a mulligan: the old hand is in the library now and the new one is not drawn yet. It goes out as a state of its own: a card
             // that comes straight back needs its library id in the first state, else the client leaves it in the hand (seen in the fan)
@@ -488,7 +561,7 @@ public final class ForgeBackend implements GameBackend {
             return;
         }
         if (ev instanceof forge.game.event.GameEventTurnBegan || ev instanceof forge.game.event.GameEventTurnPhase) batching = false;
-        if (batching) return;       // collected into the next decision-time diff
+        if (batching) return; // collected into the next decision-time diff
         // All combat damage of a step must reach the client in ONE diff: the client builds one combat frame (attack
         // lunge + hits) per run of consecutive DamageDealt events, so one diff per creature showed two separate hits.
         // The held annotations go out with the next diff (deaths, next step or the next request).
@@ -501,13 +574,15 @@ public final class ForgeBackend implements GameBackend {
             GameStateMessage.Builder dmg = sync.diffHeldCombatWithoutStack();
             if (dmg != null) {
                 session.sendGre(gameState(dmg));
-                try { Thread.sleep(TRIGGER_AFTER_COMBAT_MS); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                if (!room.usesSharedPresentation()) {
+                    try { Thread.sleep(TRIGGER_AFTER_COMBAT_MS); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                }
             }
         }
         GameStateMessage.Builder d = sync.diff(false, false);
         if (d == null) return;
         session.sendGre(gameState(d));
-        if (STEP_DELAY_MS > 0 && index == 0 && hasStepChange(d)) {
+        if (!room.usesSharedPresentation() && STEP_DELAY_MS > 0 && index == 0 && hasStepChange(d)) {
             // Forge runs steps without pause when nobody stops; give the client's phase ladder time to show each step.
             try { Thread.sleep(STEP_DELAY_MS); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
         }
@@ -539,10 +614,14 @@ public final class ForgeBackend implements GameBackend {
 
     /** Diff (if any) + the request in one batch, with the human shown as deciding player. */
     private void sendRequest(GREToClientMessage.Builder request) {
+        if (hosted != null) {
+            if (hostedPlayerLeft()) throw new forge.game.player.PlayerDecisionCancelled(human);
+            hostedDecisionLosses = game.getLostPlayers().size();
+        }
         batching = false;
         if (castPoint != null && CAST_PROMPTS.contains(request.getType()) && undoable(castPoint)) request.setAllowUndo(true);
         sync.setDecisionPlayer(human);
-        GameStateMessage.Builder d = sync.diff(!playStageSent && introSent);
+        GameStateMessage.Builder d = sync.diff(!playStageSent && introSent, true, hosted != null && request.getAllowUndo());
         if (d != null && !playStageSent) playStageSent = true;
         request.setGameStateId(sync.lastStateId());
         if (d != null) session.sendGre(gameState(d), request);
@@ -552,6 +631,10 @@ public final class ForgeBackend implements GameBackend {
     /** Called once the human answered: decisions go back to whoever Forge says has priority. */
     private void decided() {
         sync.setDecisionPlayer(null);
+        if (hosted != null) {
+            hosted.decisionFinished();
+            room.publishDecisionStatus();
+        }
     }
 
     private GREToClientMessage.Builder gameState(GameStateMessage.Builder gs) {
@@ -567,7 +650,7 @@ public final class ForgeBackend implements GameBackend {
     // As on Arena: mana tapped at a priority prompt, and a cast that is still being chosen or paid. Each point is the
     // game as it was before that step; anything random or a library change (a draw, a search) closes the window.
 
-    private record UndoPoint(forge.game.undo.GameMemento memento, long random, int libraries, List<Card> tokens) {}
+    private record UndoPoint(forge.game.undo.GameMemento memento, long random, int libraries, int losses, List<Card> tokens) {}
 
     /** Thrown out of a cast's prompt when the client asks to undo it; MtgaController.playChosenSpellAbility restores the game. */
     private static final class UndoCast extends RuntimeException {
@@ -586,7 +669,7 @@ public final class ForgeBackend implements GameBackend {
     private UndoPoint undoPoint() {
         List<Card> tokens = new ArrayList<>();
         for (Card c : game.getCardsIn(ZoneType.Battlefield)) if (c.isToken()) tokens.add(c);
-        return new UndoPoint(forge.game.undo.GameMemento.capture(game), forge.util.MyRandom.callCount(), librarySizes(), tokens);
+        return new UndoPoint(forge.game.undo.GameMemento.capture(game), forge.util.MyRandom.callCount(), librarySizes(), game.getLostPlayers().size(), tokens);
     }
 
     private int librarySizes() {
@@ -600,7 +683,8 @@ public final class ForgeBackend implements GameBackend {
      * the battlefield (a sacrificed Treasure is gone for the client: it cannot come back).
      */
     private boolean undoable(UndoPoint p) {
-        if (p == null || p.random() != forge.util.MyRandom.callCount() || p.libraries() != librarySizes()) return false;
+        if (p == null || p.random() != forge.util.MyRandom.callCount() || p.libraries() != librarySizes()
+                || p.losses() != game.getLostPlayers().size()) return false;
         for (Card t : p.tokens()) {
             Card now = game.getCardState(t);
             if (now == null || !now.isInZone(ZoneType.Battlefield)) return false;
@@ -608,7 +692,7 @@ public final class ForgeBackend implements GameBackend {
         return true;
     }
 
-    private void restore(UndoPoint p) {
+    private void restore(UndoPoint p, boolean clientUndo) {
         // the card id counters are game fields the snapshot rewinds: a card made later would reuse an id StateSync has
         // already bound to another object (the client got an action on an object it never saw). Keep them moving forward.
         int cardIds = game.nextCardId(), hiddenIds = game.nextHiddenCardId();
@@ -622,27 +706,80 @@ public final class ForgeBackend implements GameBackend {
         game.updateTurnForView(); game.updateCombatForView();
         // the restored state goes out now: a cast card back in hand gets its new instance id before the next prompt's
         // actions are built (they named the id it had on the stack, which the client had already dropped)
-        sendDiff(true);
+        if (clientUndo) {
+            // Arena treats Undo as a distinct state update and uses it to end the old workflow.
+            session.sendGre(gameState(sync.diff(false, true, true)
+                    .setUpdate(com.wizards.mtga.gre.GameStateUpdate.GameStateUpdate_Undo)));
+        } else {
+            sendDiff(true);
+        }
+        if (hosted != null) room.refreshOthers(this);
     }
 
     /** A request of the cast in progress offers Undo when going back is still safe. */
     private static final java.util.Set<GREMessageType> CAST_PROMPTS = java.util.EnumSet.of(GREMessageType.GREMessageType_SelectTargetsReq,
             GREMessageType.GREMessageType_PayCostsReq, GREMessageType.GREMessageType_CastingTimeOptionsReq, GREMessageType.GREMessageType_NumericInputReq);
 
+    private static final ClientToGREMessage SUBMIT_ATTACKERS = ClientToGREMessage.newBuilder()
+            .setType(ClientMessageType.ClientMessageType_SubmitAttackersReq).build();
+    private static final ClientToGREMessage SUBMIT_BLOCKERS = ClientToGREMessage.newBuilder()
+            .setType(ClientMessageType.ClientMessageType_SubmitBlockersReq).build();
+    private int hostedDecisionLosses;
+
     private ClientToGREMessage await(Predicate<ClientToGREMessage> want) {
+        return await(want, null);
+    }
+
+    /** Refreshes an outstanding offer after Forge has finished removing a player. */
+    private ClientToGREMessage await(Predicate<ClientToGREMessage> want, java.util.function.BooleanSupplier refresh) {
+        if (hosted != null) room.publishDecisionStatus();
+        int losses = hosted == null ? 0 : hostedDecisionLosses;
         try {
             while (true) {
                 ClientToGREMessage m = inbox.take();
                 if (m == POISON) throw new IllegalStateException("client disconnected");
-                if (m == CONCEDE_WAKE) {
-                    if (!room.applyConcessions()) continue;     // already applied (a stale wake-up)
-                    throw new ForgeMatch.Conceded();
+                if (hosted != null) {
+                    if (concedeAsked && defersHostedConcession()) {
+                        decided();
+                        throw new UndoCast(); // roll back before Forge removes the player
+                    }
+                    if (room.applyConcessions() || game.isGameOver()) throw new ForgeMatch.Conceded();
+                    if (hostedPlayerLeft()) {
+                        decided();
+                        sync.clearRevealed();
+                        inbox.clear();
+                        if (want.test(HOSTED_CONCESSION) || want.test(SUBMIT_ATTACKERS) || want.test(SUBMIT_BLOCKERS))
+                            return HOSTED_CONCESSION;
+                        throw new forge.game.player.PlayerDecisionCancelled(human);
+                    }
+                    int currentLosses = game.getLostPlayers().size();
+                    if (refresh != null && currentLosses != losses) {
+                        losses = currentLosses;
+                        if (!refresh.getAsBoolean()) {
+                            decided();
+                            return INVALIDATED_DECISION;
+                        }
+                    }
+                    if (m == REATTACH) room.refreshHostedViews();
+                    if (m == REATTACH || m == CONCEDE_WAKE || !hosted.isCurrentReply(m)) continue;
+                } else if (m == CONCEDE_WAKE) {
+                    if (room.applyConcessions()) throw new ForgeMatch.Conceded();
+                    continue;
                 }
                 // Undo inside a cast (a prompt that could be cancelled): back out the whole cast
                 if (m.getType() == ClientMessageType.ClientMessageType_UndoReq && !want.test(m) && castPoint != null
-                        && want.test(CANCEL_PROBE) && undoable(castPoint)) {
-                    decided();
-                    throw new UndoCast();
+                        && want.test(CANCEL_PROBE)) {
+                    if (undoable(castPoint)) {
+                        decided();
+                        throw new UndoCast();
+                    }
+                    // The client already consumed its submit callback. Restore the decision if
+                    // the checkpoint became unsafe while its originally legal Undo was in flight.
+                    if (hosted != null) {
+                        var retry = hosted.retryWithoutUndo();
+                        if (retry != null) sendRequest(retry);
+                        continue;
+                    }
                 }
                 if (want.test(m)) {
                     decided();
@@ -732,6 +869,7 @@ public final class ForgeBackend implements GameBackend {
      * mulligans does the client pick the N cards for the bottom (Forge would tuck right after each redraw).
      */
     boolean askMulligan(int toBottom) {
+        if (hostedPlayerLeft()) return true;
         sync.setMulliganCount(human, mulligans);
         CardCollectionView drawn = human.getCardsIn(ZoneType.Hand);
         if (introSent && toBottom > 0 && toBottom >= drawn.size()) {
@@ -762,6 +900,7 @@ public final class ForgeBackend implements GameBackend {
         mulliganAsked = false;
         if (r.getType() == ClientMessageType.ClientMessageType_ConcedeReq) {
             human.concede();
+            room.setMulliganPending(human, false, true);
             return true;
         }
         boolean keep = r.getMulliganResp().getDecision() == MulliganOption.MulliganOption_AcceptHand;
@@ -775,7 +914,13 @@ public final class ForgeBackend implements GameBackend {
         room.setMulliganPending(human, false, true);      // kept: the opponent's client stops waiting on this seat
         if (toBottom > 0) {
             CardCollectionView hand = human.getCardsIn(ZoneType.Hand);
-            CardCollectionView bottom = askTuck(hand, toBottom);
+            CardCollectionView bottom;
+            try {
+                bottom = askTuck(hand, toBottom);
+            } catch (forge.game.player.PlayerDecisionCancelled left) {
+                if (left.player() != human) throw left;
+                return true;
+            }
             if (bottom.size() != toBottom) bottom = ((PlayerControllerAi) human.getController()).getAi().getCardsToDiscard(toBottom, null, null);
             for (Card c : bottom) game.getAction().moveToLibrary(c, -1, null);
             sendDiff(false);
@@ -887,7 +1032,7 @@ public final class ForgeBackend implements GameBackend {
 
     private GREToClientMessage.Builder mulliganReq() {
         GREToClientMessage.Builder m = req(GREMessageType.GREMessageType_MulliganReq);
-        m.getMulliganReqBuilder().setMulliganType(com.wizards.mtga.gre.MulliganType.MulliganType_London).setFreeMulliganCount(game.getRules().hasAppliedVariant(forge.game.GameType.Brawl) ? 1 : 0).setMulliganCount(mulligans);
+        m.getMulliganReqBuilder().setMulliganType(com.wizards.mtga.gre.MulliganType.MulliganType_London).setFreeMulliganCount(sync.freeMulliganCount()).setMulliganCount(mulligans);
         m.getPromptBuilder().setPromptId(PROMPT_MULLIGAN).addParameters(numberParam("NumberOfCards", 7));
         return m;
     }
@@ -1714,8 +1859,8 @@ public final class ForgeBackend implements GameBackend {
     }
 
     /**
-     * As above for weighted picks (collect evidence N): the client sums the per-card weights and only enables Submit once the
-     * total reaches minWeight (SelectNReq weights, parallel to ids; a weighted request opens the sum-aware workflow).
+     * Weighted picks use a point range in SelectNReq's selection bounds. Arena's in-place
+     * weighted workflow compares the sum against MinSel and MaxSel, even when MinWeight is present.
      */
     CardCollection askCostSelection(List<Card> options, int min, int max, int promptId, Card source, List<Integer> weights, int minWeight) {
         COST_SELECTIONS.incrementAndGet();
@@ -1734,7 +1879,8 @@ public final class ForgeBackend implements GameBackend {
             byId.put(iid(c), c);
             sn.addIds(iid(c));
         }
-        if (weights != null) sn.addAllWeights(weights).setMinWeight(minWeight).setMaxWeight(Integer.MAX_VALUE);
+        if (weights != null) sn.addAllWeights(weights).setMinSel(minWeight).setMaxSel(-1)
+                .setMinWeight(minWeight).setMaxWeight(Integer.MAX_VALUE);
         if (promptId == 0) promptId = amount == 2 ? PROMPT_CHOOSE_TWO : PROMPT_CHOOSE_CARD;
         sn.getPromptBuilder().setPromptId(promptId);
         req.getPromptBuilder().setPromptId(promptId);
@@ -2014,7 +2160,7 @@ public final class ForgeBackend implements GameBackend {
      */
     Player askSelectPlayer(List<Player> players, boolean optional, String title, Card source) {
         Map<Integer, Player> byId = new LinkedHashMap<>();
-        for (Player p : players) byId.put(StateSync.seat(p, human), p);
+        for (Player p : players) byId.put(sync.seatOf(p), p);
         batching = false;
         sync.setDecisionPlayer(human);
         sendDiff(false);
@@ -2555,6 +2701,9 @@ public final class ForgeBackend implements GameBackend {
 
     /** Priority for the human: returns the chosen ability, or null to pass. */
     List<SpellAbility> askPriority(Player me) {
+        // A hosted concession can be applied by the priority event after Forge checked the
+        // player was still active. Leave this priority boundary without opening a new request.
+        if (hostedPlayerLeft()) return null;
         batching = false;
         if (!keepUndo || (!undoPoints.isEmpty() && !undoable(undoPoints.peek()))) undoPoints.clear();
         keepUndo = false;
@@ -2636,7 +2785,7 @@ public final class ForgeBackend implements GameBackend {
             Action.Builder ab = Action.newBuilder().setActionType(at).setGrpId(grp(host)).setInstanceId(iid);
             if (abilityGrp != 0) ab.setAbilityGrpId(abilityGrp);
             if (at != ActionType.ActionType_Play && at != ActionType.ActionType_PlayMDFC) {
-                SpellAbility costSa = withReducedCost(shownCost, me);
+                SpellAbility costSa = withPreviewCost(shownCost, me);
                 addManaCost(ab, costSa, iid);
                 // without an auto-tap solution the client treats a costed action as unaffordable: no playable highlight
                 List<SpellAbility> taps = new ArrayList<>();
@@ -2739,14 +2888,15 @@ public final class ForgeBackend implements GameBackend {
         sendRequest(req);
 
         ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_PerformActionResp, ClientMessageType.ClientMessageType_ConcedeReq,
-                ClientMessageType.ClientMessageType_UndoReq));
+                ClientMessageType.ClientMessageType_UndoReq), () -> false);
+        if (r == INVALIDATED_DECISION) return askPriority(me);
         if (r.getType() == ClientMessageType.ClientMessageType_ConcedeReq) {
             human.concede();
             return null;
         }
         if (r.getType() == ClientMessageType.ClientMessageType_UndoReq) {
-            if (!undoPoints.isEmpty()) {
-                restore(undoPoints.pop());
+            if (!undoPoints.isEmpty() && undoable(undoPoints.peek())) {
+                restore(undoPoints.pop(), true);
                 System.out.println("[mtga] undo: mana tap taken back (" + undoPoints.size() + " left)");
             }
             keepUndo = true;
@@ -2782,6 +2932,7 @@ public final class ForgeBackend implements GameBackend {
     // ---- combat ------------------------------------------------------------------------------------------------
 
     void askAttackers(Player me, forge.game.combat.Combat combat) {
+        if (hostedPlayerLeft()) return;
         // every defender the client can name: the opposing player, planeswalkers and battles (a battle goes out as a PlanesWalker
         // recipient: the client only matches the recipient's entity id, never the card type)
         List<GameEntity> defenders = new ArrayList<>();
@@ -2814,7 +2965,27 @@ public final class ForgeBackend implements GameBackend {
         sendRequest(attackersReq(legal, chosen));
 
         while (true) {
-            ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_DeclareAttackersResp, ClientMessageType.ClientMessageType_SubmitAttackersReq));
+            ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_DeclareAttackersResp,
+                    ClientMessageType.ClientMessageType_SubmitAttackersReq), () -> {
+                legal.entrySet().removeIf(e -> {
+                    Card attacker = e.getKey();
+                    e.getValue().removeIf(defender -> !presentDefender(defender)
+                            || !forge.game.combat.CombatUtil.canAttack(attacker, defender));
+                    return !attacker.isInPlay() || attacker.getController() != me || e.getValue().isEmpty();
+                });
+                candidates.retainAll(legal.keySet());
+                chosen.entrySet().removeIf(e -> !legal.getOrDefault(e.getKey(), List.of()).contains(e.getValue()));
+                exertable.retainAll(legal.keySet());
+                exerting.retainAll(chosen.keySet());
+                if (legal.isEmpty()) return false;
+                sendRequest(attackersReq(legal, chosen));
+                return true;
+            });
+            if (hostedPlayerLeft()) return;
+            if (r == INVALIDATED_DECISION) {
+                session.sendGre(req(GREMessageType.GREMessageType_SubmitAttackersResp));
+                return;
+            }
             System.out.println("[mtga] client combat message " + r.getType() + " " + r.toString().replace("\n", " "));
             if (r.getType() == ClientMessageType.ClientMessageType_DeclareAttackersResp) {
                 // each response only lists the attackers the player just toggled (DeclareAttackerRequest.UpdateAttacker)
@@ -2831,7 +3002,11 @@ public final class ForgeBackend implements GameBackend {
                     if (c == null || !legal.containsKey(c)) continue;
                     if (a.hasSelectedDamageRecipient()) {
                         GameEntity d = defenderOf(a.getSelectedDamageRecipient(), legal.get(c));
-                        chosen.put(c, d != null ? d : preferredDefender(legal.get(c)));
+                        if (d == null) {
+                            System.out.println("[mtga] ignored attacker selection with an illegal defender");
+                            continue;
+                        }
+                        chosen.put(c, d);
                         if (a.getAlternativeGrpId() == ALT_ATTACK_EXERT && exertable.contains(c)) exerting.add(c); else exerting.remove(c);
                     } else if (exerting.contains(c) == (a.getAlternativeGrpId() == ALT_ATTACK_EXERT)) {
                         chosen.remove(c);      // the variant it was declared with was undeclared
@@ -2854,6 +3029,13 @@ public final class ForgeBackend implements GameBackend {
         session.sendGre(req(GREMessageType.GREMessageType_SubmitAttackersResp));
     }
 
+    private boolean presentDefender(GameEntity defender) {
+        if (defender instanceof Player p) return p.isInGame();
+        if (!(defender instanceof Card card) || !card.isInPlay() || !card.getController().isInGame()) return false;
+        Card current = game.getCardState(card);
+        return current != null && current.equalsWithGameTimestamp(card) && current.isInPlay();
+    }
+
     /** The default target of a mass or auto attack: the player when legal, else the first planeswalker or battle. */
     private static GameEntity preferredDefender(List<GameEntity> options) {
         for (GameEntity d : options) if (d instanceof Player) return d;
@@ -2863,7 +3045,7 @@ public final class ForgeBackend implements GameBackend {
     private GameEntity defenderOf(com.wizards.mtga.gre.DamageRecipient dr, List<GameEntity> options) {
         for (GameEntity d : options) {
             if (dr.getType() == com.wizards.mtga.gre.DamageRecType.DamageRecType_PlanesWalker && d instanceof Card && iid((Card) d) == dr.getPlaneswalkerInstanceId()) return d;
-            if (dr.getType() == com.wizards.mtga.gre.DamageRecType.DamageRecType_Player && d instanceof Player) return d;
+            if (dr.getType() == com.wizards.mtga.gre.DamageRecType.DamageRecType_Player && d instanceof Player p && sync.seatOf(p) == dr.getPlayerSystemSeatId()) return d;
         }
         return null;
     }
@@ -2940,7 +3122,7 @@ public final class ForgeBackend implements GameBackend {
                     .setType(com.wizards.mtga.gre.DamageRecType.DamageRecType_PlanesWalker).setPlaneswalkerInstanceId(iid((Card) d)).build();
         }
         return com.wizards.mtga.gre.DamageRecipient.newBuilder()
-                .setType(com.wizards.mtga.gre.DamageRecType.DamageRecType_Player).setPlayerSystemSeatId(StateSync.AI_SEAT).build();
+                .setType(com.wizards.mtga.gre.DamageRecType.DamageRecType_Player).setPlayerSystemSeatId(sync.seatOf((Player) d)).build();
     }
 
     private com.wizards.mtga.gre.Attacker attackerOf(Card c, List<GameEntity> options) {
@@ -2988,7 +3170,9 @@ public final class ForgeBackend implements GameBackend {
     }
 
     void askBlockers(Player me, forge.game.combat.Combat combat) {
-        List<Card> attackers = new ArrayList<>(combat.getAttackers());
+        if (hostedPlayerLeft()) return;
+        List<Card> attackers = new ArrayList<>(combat.getAttackers().stream()
+                .filter(a -> combat.getDefenderPlayerByAttacker(a) == me).toList());
         if (attackers.isEmpty()) return;
         List<Card> blockers = new ArrayList<>();
         for (Card c : me.getCreaturesInPlay()) {
@@ -3002,16 +3186,34 @@ public final class ForgeBackend implements GameBackend {
         sendRequest(blockersReq(blockers, attackers, assignment));
 
         while (true) {
-            ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_DeclareBlockersResp, ClientMessageType.ClientMessageType_SubmitBlockersReq));
+            ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_DeclareBlockersResp,
+                    ClientMessageType.ClientMessageType_SubmitBlockersReq), () -> {
+                attackers.removeIf(a -> !a.isInPlay() || !a.getController().isInGame()
+                        || !combat.getAttackers().contains(a) || combat.getDefenderPlayerByAttacker(a) != me);
+                blockers.removeIf(b -> {
+                    boolean gone = !b.isInPlay() || b.getController() != me;
+                    if (gone) combat.undoBlockingAssignment(b);
+                    return gone;
+                });
+                assignment.entrySet().removeIf(e -> !blockers.contains(e.getKey()) || !attackers.contains(e.getValue())
+                        || !forge.game.combat.CombatUtil.canBlock(e.getValue(), e.getKey()));
+                applyAssignment(combat, blockers, assignment);
+                if (attackers.isEmpty() || blockers.isEmpty()) return false;
+                sendRequest(blockersReq(blockers, attackers, assignment));
+                return true;
+            });
+            if (hostedPlayerLeft()) return;
+            if (r == INVALIDATED_DECISION) break;
             System.out.println("[mtga] client combat message " + r.getType() + " " + r.toString().replace("\n", " "));
             if (r.getType() == ClientMessageType.ClientMessageType_DeclareBlockersResp) {
                 for (com.wizards.mtga.gre.Blocker b : r.getDeclareBlockersResp().getSelectedBlockersList()) {
                     Card blocker = sync.card(b.getBlockerInstanceId());
-                    if (blocker == null) continue;
+                    if (!blockers.contains(blocker)) continue;
                     assignment.remove(blocker);
                     for (int aid : b.getSelectedAttackerInstanceIdsList()) {
                         Card attacker = sync.card(aid);
-                        if (attacker != null && attackers.contains(attacker)) assignment.put(blocker, attacker);
+                        if (attackers.contains(attacker) && forge.game.combat.CombatUtil.canBlock(attacker, blocker))
+                            assignment.put(blocker, attacker);
                     }
                 }
                 // the picks live in the combat while choosing: the state diff makes the client space the blockers and draw the lines
@@ -3049,7 +3251,7 @@ public final class ForgeBackend implements GameBackend {
     Map<Card, Integer> askAssignDamage(Card attacker, List<Card> blockers, int damage, GameEntity defender, Map<Card, Integer> suggested) {
         boolean toQuarry = defender != null && attacker.isAttacking()
                 && (attacker.hasKeyword(forge.game.keyword.Keyword.TRAMPLE) || (attacker.hasKeyword("Trample:Planeswalker") && defender instanceof Card));
-        int quarryId = !toQuarry ? 0 : defender instanceof Player p ? StateSync.seat(p, human) : iid((Card) defender);
+        int quarryId = !toQuarry ? 0 : defender instanceof Player p ? sync.seatOf(p) : iid((Card) defender);
         Map<Integer, Card> byId = new java.util.LinkedHashMap<>();
         com.wizards.mtga.gre.DamageAssigner.Builder da = com.wizards.mtga.gre.DamageAssigner.newBuilder().setInstanceId(iid(attacker)).setTotalDamage(damage);
         for (Card b : blockers) {
@@ -3112,25 +3314,9 @@ public final class ForgeBackend implements GameBackend {
         Card host = sa.getHostCard();
         int min = tgt.getMinTargets(host, sa);
         int max = tgt.getMaxTargets(host, sa);
-        List<GameEntity> candidates = tgt.getAllCandidates(sa, false);
-        List<forge.game.spellability.SpellAbilityStackInstance> stackCandidates = new ArrayList<>();
-        if (tgt.getZone() != null && tgt.getZone().contains(ZoneType.Stack)) {
-            for (forge.game.spellability.SpellAbilityStackInstance si : game.getStack()) {
-                if (sa.canTargetSpellAbility(si.getSpellAbility())) stackCandidates.add(si);
-            }
-        }
-        if (candidates.isEmpty() && stackCandidates.isEmpty()) return min == 0;
-        if (max <= 0) return min <= 0;      // "up to X targets" with X = 0 (Kozilek's Command): nothing to choose
-
-        Map<Integer, Object> byId = new LinkedHashMap<>();
-        for (GameEntity e : candidates) {
-            int id = e instanceof Player ? StateSync.seat((Player) e, human) : iid((Card) e);
-            byId.put(id, e);
-        }
-        for (forge.game.spellability.SpellAbilityStackInstance si : stackCandidates) {
-            int id = sync.stackIid(si);
-            if (id != 0) byId.put(id, si.getSpellAbility());
-        }
+        if (max <= 0) return min <= 0;
+        Map<Integer, Object> byId = targetCandidates(sa, tgt);
+        if (byId.isEmpty()) return min == 0;
         // more targets needed than there are (Indomitable Creativity with X above the legal targets): the client could never submit, and
         // the fake client looped on it; give up and let the cast be undone
         if (min > byId.size()) {
@@ -3151,9 +3337,33 @@ public final class ForgeBackend implements GameBackend {
         int abilityGrp = sa.isSpell() ? 0 : abilities.abilityId(sa.getRootAbility(), grp(host));
         List<Object> chosen = new ArrayList<>();
         sendRequest(targetsReq(byId, chosen, min, max, host, abilityGrp));
+        java.util.function.BooleanSupplier refresh = () -> {
+            Map<Integer, Object> fresh = targetCandidates(sa, tgt);
+            List<Object> stillSelected = new ArrayList<>();
+            for (Object selected : chosen) {
+                for (Map.Entry<Integer, Object> old : byId.entrySet()) {
+                    if (old.getValue() == selected && fresh.containsKey(old.getKey())) {
+                        stillSelected.add(fresh.get(old.getKey()));
+                        break;
+                    }
+                }
+            }
+            chosen.clear();
+            chosen.addAll(stillSelected);
+            byId.clear();
+            byId.putAll(fresh);
+            if (fresh.size() < min) return false;
+            if (fresh.isEmpty()) return false;
+            sendRequest(targetsReq(byId, chosen, min, max, host, abilityGrp));
+            return true;
+        };
         while (true) {
             ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_SelectTargetsResp,
-                    ClientMessageType.ClientMessageType_SubmitTargetsReq, ClientMessageType.ClientMessageType_CancelActionReq));
+                    ClientMessageType.ClientMessageType_SubmitTargetsReq, ClientMessageType.ClientMessageType_CancelActionReq), refresh);
+            if (r == INVALIDATED_DECISION) {
+                session.sendGre(req(GREMessageType.GREMessageType_SubmitTargetsResp));
+                return min == 0;
+            }
             System.out.println("[mtga] client target message " + r.getType() + " " + r.toString().replace("\n", " "));
             if (r.getType() == ClientMessageType.ClientMessageType_CancelActionReq) return false;
             if (r.getType() == ClientMessageType.ClientMessageType_SubmitTargetsReq && chosen.size() >= min) break;
@@ -3177,6 +3387,23 @@ public final class ForgeBackend implements GameBackend {
         return askDistribution(sa);
     }
 
+    private Map<Integer, Object> targetCandidates(SpellAbility sa, forge.game.spellability.TargetRestrictions tgt) {
+        Map<Integer, Object> byId = new LinkedHashMap<>();
+        for (GameEntity e : tgt.getAllCandidates(sa, false)) {
+            if (e instanceof Player p && !p.isInGame()) continue;
+            int id = e instanceof Player p ? sync.seatOf(p) : iid((Card) e);
+            byId.put(id, e);
+        }
+        if (tgt.getZone() != null && tgt.getZone().contains(ZoneType.Stack)) {
+            for (forge.game.spellability.SpellAbilityStackInstance si : game.getStack()) {
+                if (!sa.canTargetSpellAbility(si.getSpellAbility())) continue;
+                int id = sync.stackIid(si);
+                if (id != 0) byId.put(id, si.getSpellAbility());
+            }
+        }
+        return byId;
+    }
+
     /**
      * "Divided as you choose" (Fury, Pyrokinesis, The Earth Crystal): once the targets are picked the amount must be split among
      * them, or the effect finds no share for a target and the game thread dies. A single target takes it all, as many targets as
@@ -3197,7 +3424,7 @@ public final class ForgeBackend implements GameBackend {
             for (GameObject t : targets) shares.put(t, left-- > 0 ? 1 : 0);
         } else {
             Map<Integer, GameObject> byId = new LinkedHashMap<>();
-            for (GameObject t : targets) byId.put(t instanceof Player p ? StateSync.seat(p, human) : iid((Card) t), t);
+            for (GameObject t : targets) byId.put(t instanceof Player p ? sync.seatOf(p) : iid((Card) t), t);
             Card host = sa.getHostCard();
             GREToClientMessage.Builder req = req(GREMessageType.GREMessageType_DistributionReq);
             req.getPromptBuilder().setPromptId(PROMPT_FORGE_TEXT).addParameters(textParam("Text", "Divide " + total + " among the targets"));
@@ -4193,6 +4420,23 @@ public final class ForgeBackend implements GameBackend {
      * Anarchomancer, Thronscape Familiar, Ruby Medallion...) applied. The auto-tap preview and the "Pay" button used the printed
      * cost, so they tapped lands for mana the reduced cost never asked for, and the extra mana floated.
      */
+    static SpellAbility withPreviewCost(SpellAbility sa, Player me) {
+        Card host = sa.getHostCard();
+        if (!sa.isSpell() || !host.isCommander() || !host.isInZone(ZoneType.Command) || sa.getPayCosts() == null)
+            return withReducedCost(sa, me);
+        // Forge charges tax against castFrom. In a preview there is no cast yet, so use the current origin only while computing the cost.
+        var previous = host.getCastFrom();
+        try {
+            host.setCastFrom(host.getZone());
+            SpellAbility preview = sa.copy();
+            preview.setActivatingPlayer(me);
+            preview.setPayCosts(forge.game.cost.CostAdjustment.adjust(sa.getPayCosts(), preview, false));
+            return withReducedCost(preview, me);
+        } finally {
+            host.setCastFrom(previous);
+        }
+    }
+
     private static SpellAbility withReducedCost(SpellAbility sa, Player me) {
         sa = withGrantedAffinity(sa, me);
         try {
@@ -4289,10 +4533,7 @@ public final class ForgeBackend implements GameBackend {
         if (sa.getPayCosts() == null) return;
         // a Phyrexian pip is [color, Phyrexian]: with no auto-tap solution the client still lets a cost made only of such pips be cast
         // (ActionExtensions.CanAffordToCast), which is how {U/P} is castable for 2 life with no blue source
-        // a commander in the command zone costs {2} more for each earlier cast (CostAdjustment); the printed cost is not what the client must afford
-        forge.game.cost.Cost cost = sa.getPayCosts();
-        if (sa.isSpell() && sa.getHostCard().isCommander() && sa.getHostCard().isInZone(ZoneType.Command)) cost = forge.game.cost.CostAdjustment.adjust(cost, sa, false);
-        ab.addAllManaCost(manaRequirements(cost.getTotalMana(), objectId, true));
+        ab.addAllManaCost(manaRequirements(sa.getPayCosts().getTotalMana(), objectId, true));
     }
 
     // ---- the human's Forge controller --------------------------------------------------------------------------
@@ -4401,16 +4642,18 @@ public final class ForgeBackend implements GameBackend {
             v.removeIf(c -> !canPay.test(c));
             if (!cost.canTapSource) v.remove(source);
             if (power >= 0) {
-                v.removeIf(c -> c.getNetPower() <= 0);
                 List<Integer> weights = new ArrayList<>();
                 int total = 0;
-                for (Card c : v) { weights.add(c.getNetPower()); total += c.getNetPower(); }
+                for (Card c : v) {
+                    int weight = forge.game.card.CardLists.getTotalPower(List.of(c), ability);
+                    weights.add(weight);
+                    total += weight;
+                }
                 if (total < power) return super.visit(cost);
                 CardCollection chosen = askCostSelection(v, 1, v.size(), PROMPT_CHOOSE_CARD, source, weights, power);
                 if (chosen.isEmpty()) return null;      // cancelled
-                int sum = 0;
-                for (Card c : chosen) sum += c.getNetPower();
-                return sum >= power ? forge.game.cost.PaymentDecision.card(chosen) : null;
+                return forge.game.card.CardLists.getTotalPower(chosen, ability) >= power
+                        ? forge.game.cost.PaymentDecision.card(chosen) : null;
             }
             int n = cost.getAbilityAmount(ability);
             if (n <= 0 || v.size() < n) return super.visit(cost);      // always ask, even for the last creature: a silent tap is how Station took the only untapped attacker
@@ -4465,9 +4708,14 @@ public final class ForgeBackend implements GameBackend {
         @Override
         public CardCollectionView chooseCardsToDiscardToMaximumHandSize(int numDiscard) {
             List<Card> hand = new ArrayList<>(player.getCardsIn(ZoneType.Hand));
-            CardCollection chosen = askSelectCards(hand, numDiscard, numDiscard,
-                    com.wizards.mtga.gre.SelectionContext.SelectionContext_Discard, PROMPT_DISCARD, "count", null);
-            return chosen.size() == numDiscard ? chosen : super.chooseCardsToDiscardToMaximumHandSize(numDiscard);
+            try {
+                CardCollection chosen = askSelectCards(hand, numDiscard, numDiscard,
+                        com.wizards.mtga.gre.SelectionContext.SelectionContext_Discard, PROMPT_DISCARD, "count", null);
+                return chosen.size() == numDiscard ? chosen : super.chooseCardsToDiscardToMaximumHandSize(numDiscard);
+            } catch (forge.game.player.PlayerDecisionCancelled left) {
+                if (left.player() != player) throw left;
+                return CardCollection.EMPTY;
+            }
         }
 
         @Override
@@ -4564,7 +4812,11 @@ public final class ForgeBackend implements GameBackend {
             try {
                 return playChosen(sa);
             } catch (UndoCast u) {
-                restore(castPoint);
+                restore(castPoint, !concedeAsked);
+                if (hosted != null && concedeAsked) {
+                    castPoint = null;
+                    room.applyConcessions();
+                }
                 keepUndo = true;      // taps made before the cast can still be taken back
                 System.out.println("[mtga] undo: cast of " + sa.getHostCard() + " taken back");
                 return false;
@@ -4675,6 +4927,14 @@ public final class ForgeBackend implements GameBackend {
 
         @Override
         public void orderAndPlaySimultaneousSa(List<SpellAbility> activePlayerSAs) {
+            try {
+                orderTriggers(activePlayerSAs);
+            } catch (forge.game.player.PlayerDecisionCancelled left) {
+                if (left.player() != player) throw left;
+            }
+        }
+
+        private void orderTriggers(List<SpellAbility> activePlayerSAs) {
             java.util.Set<SpellAbilityStackInstance> before = new java.util.HashSet<>();
             for (SpellAbilityStackInstance si : game.getStack()) before.add(si);
             playSimultaneous(activePlayerSAs);
@@ -4685,7 +4945,8 @@ public final class ForgeBackend implements GameBackend {
                 if (before.contains(si)) break;
                 added.add(si);
             }
-            if (live() && added.size() > 1 && added.stream().allMatch(SpellAbilityStackInstance::isTrigger)) askTriggerOrder(added);
+            if (live() && !player.hasLost() && added.size() > 1 && added.stream().allMatch(
+                    si -> si.isTrigger() && si.getSpellAbility().getActivatingPlayer() == player)) askTriggerOrder(added);
         }
 
         private void playSimultaneous(List<SpellAbility> activePlayerSAs) {
@@ -5007,6 +5268,16 @@ public final class ForgeBackend implements GameBackend {
         }
 
         @Override
+        public void observePublicReveal(CardCollectionView cards, Player owner) {
+            if (!live() || hosted == null || player != human || !human.hasLost()) return;
+            var shown = new ArrayList<Card>();
+            for (Card card : cards) if (card.isInZone(ZoneType.Library) || card.isInZone(ZoneType.Hand)) shown.add(card);
+            if (shown.isEmpty()) return;
+            sync.revealToSpectator(shown, owner);
+            sendDiff(false, false);
+        }
+
+        @Override
         public org.apache.commons.lang3.tuple.ImmutablePair<CardCollection, CardCollection> arrangeForScry(CardCollection topN) {
             if (!live() || topN.isEmpty()) return super.arrangeForScry(topN);
             return askScry(topN);
@@ -5063,9 +5334,14 @@ public final class ForgeBackend implements GameBackend {
             if (!live() || valid.isEmpty()) return super.choosePermanentsToSacrifice(sa, min, max, valid, message);
             int m = Math.min(max, valid.size());
             int prompt = promptFor(message);
-            CardCollection chosen = askSelectCards(new ArrayList<>(valid), Math.min(min, m), m, com.wizards.mtga.gre.SelectionContext.SelectionContext_Resolution,
-                    prompt != 0 ? prompt : m == 1 ? PROMPT_SACRIFICE : 0, null, sa == null ? null : sa.getHostCard());
-            return chosen.size() >= Math.min(min, m) ? chosen : super.choosePermanentsToSacrifice(sa, min, max, valid, message);
+            try {
+                CardCollection chosen = askSelectCards(new ArrayList<>(valid), Math.min(min, m), m, com.wizards.mtga.gre.SelectionContext.SelectionContext_Resolution,
+                        prompt != 0 ? prompt : m == 1 ? PROMPT_SACRIFICE : 0, null, sa == null ? null : sa.getHostCard());
+                return chosen.size() >= Math.min(min, m) ? chosen : super.choosePermanentsToSacrifice(sa, min, max, valid, message);
+            } catch (forge.game.player.PlayerDecisionCancelled left) {
+                if (left.player() != player || sa == null || sa.getActivatingPlayer() == player) throw left;
+                return CardCollection.EMPTY; // a departed affected player no longer has a permanent to sacrifice
+            }
         }
 
         @Override
@@ -5090,9 +5366,14 @@ public final class ForgeBackend implements GameBackend {
                 return picked.size() >= Math.min(min, n) ? picked : super.chooseCardsToDiscardFrom(playerDiscard, sa, valid, min, max, visibleToChooser);
             }
             int m = Math.min(max, valid.size());
-            CardCollection chosen = askSelectCards(new ArrayList<>(valid), Math.min(min, m), m, com.wizards.mtga.gre.SelectionContext.SelectionContext_Discard,
-                    PROMPT_DISCARD, "count", sa == null ? null : sa.getHostCard());
-            return chosen.size() >= Math.min(min, m) ? chosen : super.chooseCardsToDiscardFrom(playerDiscard, sa, valid, min, max, visibleToChooser);
+            try {
+                CardCollection chosen = askSelectCards(new ArrayList<>(valid), Math.min(min, m), m, com.wizards.mtga.gre.SelectionContext.SelectionContext_Discard,
+                        PROMPT_DISCARD, "count", sa == null ? null : sa.getHostCard());
+                return chosen.size() >= Math.min(min, m) ? chosen : super.chooseCardsToDiscardFrom(playerDiscard, sa, valid, min, max, visibleToChooser);
+            } catch (forge.game.player.PlayerDecisionCancelled left) {
+                if (left.player() != playerDiscard || sa == null || sa.getActivatingPlayer() == player) throw left;
+                return new CardCollection(); // the departed player's hand has left the game
+            }
         }
 
         @Override

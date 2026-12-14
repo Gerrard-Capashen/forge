@@ -99,6 +99,18 @@ public final class ForgeMtgaMain {
         int artPort = Integer.getInteger("mtga.artport", 30011);
         if (artPort > 0) {
             forge.mtga.art.ArtServer art = new forge.mtga.art.ArtServer(db, artPort);
+            String commanderKey = System.getProperty("mtga.commanderMenuKey", System.getenv("FORGE_COMMANDER_MENU_KEY"));
+            if (fd != null && commanderKey != null && commanderKey.matches("[0-9a-fA-F]{32}")) {
+                try {
+                    var commander = new forge.mtga.peer.CommanderMenu(commanderKey, db, clientDir, me.displayName, profileApi, fd.decks());
+                    if (social != null) commander.attachSocial(social);
+                    art.addContext("/commander", commander::handle);
+                    fd.enableCustomCommander();
+                    Runtime.getRuntime().addShutdownHook(new Thread(commander::close, "commander-menu-shutdown"));
+                } catch (java.io.IOException | RuntimeException problem) {
+                    System.err.println("[mtga] Commander menu unavailable. Prepare a current patched client.");
+                }
+            }
             if (social != null) art.addContext("/social/", new forge.mtga.social.SocialEndpoints(social));
             forge.mtga.fd.FrontDoor frontDoor = fd;
             // the bridge asks before the client quits: people at a draft table this server hosts would lose their draft

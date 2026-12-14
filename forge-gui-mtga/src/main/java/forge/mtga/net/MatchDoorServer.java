@@ -17,6 +17,7 @@ public final class MatchDoorServer {
     private final int port;
     private final Supplier<GameBackend> backendFactory;
     private EventLoopGroup boss, workers;
+    private Channel listener;
 
     public MatchDoorServer(int port, Supplier<GameBackend> backendFactory) {
         this.port = port;
@@ -25,20 +26,27 @@ public final class MatchDoorServer {
 
     public void start() throws Exception {
         SelfSignedCertificate cert = new SelfSignedCertificate("localhost");
-        SslContext ssl = SslContextBuilder.forServer(cert.certificate(), cert.privateKey())
-                .protocols("TLSv1.2").build();
+        SslContext ssl;
+        try {
+            ssl = SslContextBuilder.forServer(cert.certificate(), cert.privateKey()).protocols("TLSv1.2").build();
+        } finally {
+            cert.delete();
+        }
         boss = new NioEventLoopGroup(1);
         workers = new NioEventLoopGroup();
-        new ServerBootstrap().group(boss, workers).channel(NioServerSocketChannel.class)
+        listener = new ServerBootstrap().group(boss, workers).channel(NioServerSocketChannel.class)
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override protected void initChannel(SocketChannel ch) {
                         ch.pipeline().addLast(ssl.newHandler(ch.alloc()), new FrameCodec(), new Handler(backendFactory.get()));
                     }
-                }).bind("127.0.0.1", port).sync();
-        System.out.println("[mtga] Match Door listening on 127.0.0.1:" + port);
+                }).bind("127.0.0.1", port).sync().channel();
+        System.out.println("[mtga] Match Door listening on 127.0.0.1:" + localPort());
     }
 
+    public int localPort() { return ((java.net.InetSocketAddress) listener.localAddress()).getPort(); }
+
     public void stop() {
+        if (listener != null) listener.close();
         if (boss != null) boss.shutdownGracefully();
         if (workers != null) workers.shutdownGracefully();
     }
