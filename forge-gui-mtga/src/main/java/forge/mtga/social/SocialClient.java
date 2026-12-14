@@ -56,6 +56,11 @@ public final class SocialClient {
     private long messageSeq;
     private final ArrayDeque<JsonObject> notices = new ArrayDeque<>();       // messages this server wants the client to show in a popup: {seq, title, text, at}
     private long noticeSeq;
+    private JsonArray commanderInvitations = new JsonArray();
+    private String commanderPrefix;
+    private java.util.function.BiConsumer<String, String> commanderMessages;
+    private CompletableFuture<?> commanderSend = CompletableFuture.completedFuture(null);
+    private int commanderSendCount;
 
     public SocialClient(Accounts accounts, FileProfileStore profiles) {
         this.accounts = accounts;
@@ -105,6 +110,7 @@ public final class SocialClient {
             notices.removeIf(m -> now - m.get("at").getAsLong() > 120_000);
             for (JsonObject m : notices) ns.add(m);
             o.add("notices", ns);
+            o.add("commanderInvitations", commanderInvitations.deepCopy());
         }
         Profile p = profiles.load();
         JsonObject self = new JsonObject();
@@ -253,9 +259,19 @@ public final class SocialClient {
                     }
                 }
                 case "game" -> {
+                    String from = m.get("from").getAsString();
+                    String payload = m.get("payload").getAsString();
+                    java.util.function.BiConsumer<String, String> commander;
+                    synchronized (lock) {
+                        commander = commanderPrefix != null && payload.startsWith(commanderPrefix) ? commanderMessages : null;
+                    }
+                    if (commander != null) {
+                        if (commanderFriend(from, false)) commander.accept(from, payload);
+                        return;
+                    }
                     JsonObject in = new JsonObject();
-                    in.addProperty("from", m.get("from").getAsString());
-                    in.addProperty("payload", m.get("payload").getAsString());
+                    in.addProperty("from", from);
+                    in.addProperty("payload", payload);
                     in.addProperty("at", System.currentTimeMillis());
                     synchronized (lock) {
                         in.addProperty("seq", ++messageSeq);
@@ -268,7 +284,7 @@ public final class SocialClient {
                 default -> { }
             }
         } catch (RuntimeException | IOException e) {
-            System.out.println("[mtga] social: bad message " + msg + " (" + e + ")");
+            System.out.println("[mtga] social: could not process a message (" + e.getClass().getSimpleName() + ")");
         }
     }
 
@@ -345,6 +361,46 @@ public final class SocialClient {
     /** The coordinator's challenge pushes ({"t":"challenge","kind":"status|countdown|match|kick|close",...}), on the session thread. */
     public void onChallengeEvent(Consumer<JsonObject> listener) { challengeListeners.add(listener); }
 
+    public void onCommanderMessage(String prefix, java.util.function.BiConsumer<String, String> listener) {
+        synchronized (lock) {
+            commanderPrefix = prefix;
+            commanderMessages = listener;
+        }
+    }
+
+    public boolean commanderFriend(String account, boolean online) {
+        synchronized (lock) {
+            return connected && lists.getAsJsonArray("friends").asList().stream().map(JsonElement::getAsJsonObject)
+                    .anyMatch(friend -> account.equals(friend.get("playerId").getAsString()) &&
+                            (!online || !friend.has("status") || !"Offline".equals(friend.get("status").getAsString())));
+        }
+    }
+
+    public void commanderInvitations(JsonArray invitations) {
+        synchronized (lock) {
+            if (commanderInvitations.equals(invitations)) return;
+            commanderInvitations = invitations;
+            version++;
+            lock.notifyAll();
+        }
+    }
+
+    /** Serialize grants issued to several friends when the host enters the queue. Never resend on a new session. */
+    public boolean sendCommanderMessage(String to, String payload) {
+        synchronized (lock) {
+            WebSocket recipientSocket = socket;
+            if (!connected || recipientSocket == null || commanderSendCount >= 12) return false;
+            JsonObject body = gameMessage(to, payload);
+            commanderSendCount++;
+            commanderSend = commanderSend.handle((old, error) -> null).thenCompose(ignored ->
+                    socket == recipientSocket ? recipientSocket.sendText(body.toString(), true) :
+                            CompletableFuture.completedFuture(null)).whenComplete((sent, error) -> {
+                synchronized (lock) { commanderSendCount--; }
+            });
+            return true;
+        }
+    }
+
     /** A REST call of this player's (challenges, ...): token and re-login handled. */
     public JsonObject api(String method, String path, JsonObject body) throws IOException { return call(method, path, body); }
 
@@ -352,12 +408,16 @@ public final class SocialClient {
     public boolean sendGame(String to, String payload) {
         WebSocket w = socket;
         if (w == null || to == null || to.isBlank() || payload == null) return false;
-        JsonObject m = new JsonObject();
-        m.addProperty("t", "game");
-        m.addProperty("to", to);
-        m.addProperty("payload", payload);
-        w.sendText(m.toString(), true);
+        w.sendText(gameMessage(to, payload).toString(), true);
         return true;
+    }
+
+    private static JsonObject gameMessage(String to, String payload) {
+        JsonObject message = new JsonObject();
+        message.addProperty("t", "game");
+        message.addProperty("to", to);
+        message.addProperty("payload", payload);
+        return message;
     }
 
     /** The player's own presence: Available, Busy, Away or Offline (appears offline to friends, the session stays). */

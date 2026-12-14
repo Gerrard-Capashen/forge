@@ -2022,6 +2022,7 @@ public class GameAction {
                 reason = GameEndReason.AllOpposingTeamsLost;
             }
             else {
+                if (losers != null) game.fireEvent(new GameEventPlayerStatsChanged(losers));
                 return;
             }
         }
@@ -2273,6 +2274,9 @@ public class GameAction {
                 continue;
             }
             p.getController().reveal(cards, zt, cardOwner, messagePrefix, msgAddSuffix);
+        }
+        for (Player observer : game.getLostPlayers()) {
+            observer.getController().observePublicReveal(cards, cardOwner);
         }
     }
 

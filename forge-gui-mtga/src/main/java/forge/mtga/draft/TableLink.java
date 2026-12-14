@@ -113,6 +113,7 @@ public final class TableLink {
                     @Override
                     public void onOpen(WebSocket w) {
                         t.socket = w;
+                        if (t.result.isDone()) { t.close(); return; }
                         t.ping = KEEPALIVE.scheduleAtFixedRate(() -> w.sendText("ping", true), 20, 20, TimeUnit.SECONDS);
                         System.out.println("[mtga] table queue: waiting in " + event);
                         w.request(1);
@@ -137,7 +138,8 @@ public final class TableLink {
                                         t.close();
                                     }
                                 } catch (RuntimeException e) {
-                                    t.result.completeExceptionally(new IOException("unexpected coordinator message: " + msg));
+                                    t.result.completeExceptionally(new IOException("Unexpected coordinator queue response"));
+                                    t.close();
                                 }
                             }
                         }
@@ -154,12 +156,11 @@ public final class TableLink {
 
                     @Override
                     public void onError(WebSocket w, Throwable error) {
-                        t.result.completeExceptionally(new IOException("coordinator: " + error.getMessage(), error));
+                        t.result.completeExceptionally(new IOException("Coordinator queue connection lost"));
                         t.close();
                     }
                 }).exceptionally(e -> {
-                    Throwable c = e.getCause() != null ? e.getCause() : e;
-                    t.result.completeExceptionally(new IOException("coordinator unreachable: " + c.getMessage(), c));
+                    t.result.completeExceptionally(new IOException("Coordinator unavailable"));
                     return null;
                 });
         return t;
@@ -177,6 +178,19 @@ public final class TableLink {
         void closed();
     }
 
+    /** An opaque, bounded byte frame on the same room protocol used by draft. */
+    public interface ByteListener {
+        void frame(int type, int slot, byte[] body);
+        void control(JsonObject message);
+        void closed();
+    }
+
+    public static final class RoomEnded extends IOException {
+        RoomEnded() { super("The host left or the coordinator room expired."); }
+    }
+
+    private static final int MAX_BYTE_BODY = 64 * 1024;
+
     private final WebSocket ws;
     private final ScheduledFuture<?> ping;
     private CompletableFuture<?> lastSend = CompletableFuture.completedFuture(null);
@@ -191,6 +205,22 @@ public final class TableLink {
 
     /** Opens the table's room as the seated slot. Nothing reaches {@code listener} before {@link #start()}. */
     public static TableLink open(Seated s, Listener listener) throws IOException {
+        return open(s, new ByteListener() {
+            @Override public void frame(int type, int slot, byte[] bytes) {
+                var body = bytes.length == 0 ? new JsonObject()
+                        : JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
+                listener.frame(type, slot, body);
+            }
+            @Override public void control(JsonObject message) { listener.control(message); }
+            @Override public void closed() { listener.closed(); }
+        }, false);
+    }
+
+    public static TableLink openBytes(Seated s, ByteListener listener) throws IOException {
+        return open(s, listener, true);
+    }
+
+    private static TableLink open(Seated s, ByteListener listener, boolean opaque) throws IOException {
         URI uri = URI.create(s.base() + "/table/" + s.table() + "?slot=" + s.slot() + "&token=" + s.token());
         CompletableFuture<TableLink> self = new CompletableFuture<>();
         WebSocket ws;
@@ -207,12 +237,17 @@ public final class TableLink {
                         private void end() {
                             if (ended) return;
                             ended = true;
-                            self.thenAccept(l -> l.stopPing());
+                            self.thenAccept(l -> { l.closed = true; l.stopPing(); });
                             listener.closed();
                         }
 
                         @Override
                         public CompletionStage<?> onBinary(WebSocket w, ByteBuffer data, boolean last) {
+                            if (opaque && data.remaining() > MAX_BYTE_BODY + 2 - partial.size()) {
+                                w.abort();
+                                end();
+                                return null;
+                            }
                             byte[] chunk = new byte[data.remaining()];
                             data.get(chunk);
                             partial.write(chunk, 0, chunk.length);
@@ -221,10 +256,10 @@ public final class TableLink {
                                 partial.reset();
                                 if (all.length >= 2) {
                                     try {
-                                        JsonObject body = all.length > 2 ? JsonParser.parseString(new String(all, 2, all.length - 2, StandardCharsets.UTF_8)).getAsJsonObject() : new JsonObject();
-                                        listener.frame(all[0] & 0xff, all[1] & 0xff, body);
+                                        listener.frame(all[0] & 0xff, all[1] & 0xff, java.util.Arrays.copyOfRange(all, 2, all.length));
                                     } catch (RuntimeException e) {
-                                        System.out.println("[mtga] table link: bad frame " + (all[0] & 0xff) + ": " + e);
+                                        if (!opaque) System.out.println("[mtga] table link: bad frame " + (all[0] & 0xff) + ": " + e);
+                                        else { w.abort(); end(); return null; }
                                     }
                                 }
                             }
@@ -234,6 +269,11 @@ public final class TableLink {
 
                         @Override
                         public CompletionStage<?> onText(WebSocket w, CharSequence data, boolean last) {
+                            if (opaque && data.length() > 1024 - text.length()) {
+                                w.abort();
+                                end();
+                                return null;
+                            }
                             text.append(data);
                             if (last) {
                                 String msg = text.toString();
@@ -242,7 +282,7 @@ public final class TableLink {
                                     try {
                                         listener.control(JsonParser.parseString(msg).getAsJsonObject());
                                     } catch (RuntimeException e) {
-                                        System.out.println("[mtga] table link: bad control message " + msg + ": " + e);
+                                        if (!opaque) System.out.println("[mtga] table link: bad control message " + msg + ": " + e);
                                     }
                                 }
                             }
@@ -258,12 +298,18 @@ public final class TableLink {
 
                         @Override
                         public void onError(WebSocket w, Throwable error) {
-                            System.out.println("[mtga] table link: " + error);
+                            if (!opaque) System.out.println("[mtga] table link: " + error);
                             end();
                         }
                     }).get(12, TimeUnit.SECONDS);
         } catch (Exception e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             Throwable c = e.getCause() != null ? e.getCause() : e;
+            if (opaque) {
+                if (c instanceof java.net.http.WebSocketHandshakeException failure && failure.getResponse().statusCode() == 410)
+                    throw new RoomEnded();
+                throw new IOException("Could not attach to the coordinator room. Check that the host is connected and no other client is using your slot.");
+            }
             throw new IOException("cannot open the draft table: " + c.getMessage(), c);
         }
         TableLink link = new TableLink(ws);
@@ -273,11 +319,19 @@ public final class TableLink {
 
     /** Sends a frame: to {@code slot} (host), or with any slot from a guest (the room puts the sender's). */
     public void send(int type, int slot, JsonObject body) throws IOException {
-        byte[] json = body.toString().getBytes(StandardCharsets.UTF_8);
-        byte[] msg = new byte[json.length + 2];
+        sendFrame(type, slot, body.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    public void sendBytes(int type, int slot, byte[] body) throws IOException {
+        if (body.length > MAX_BYTE_BODY) throw new IOException("Table relay frame is too large");
+        sendFrame(type, slot, body);
+    }
+
+    private void sendFrame(int type, int slot, byte[] body) throws IOException {
+        byte[] msg = new byte[body.length + 2];
         msg[0] = (byte) type;
         msg[1] = (byte) slot;
-        System.arraycopy(json, 0, msg, 2, json.length);
+        System.arraycopy(body, 0, msg, 2, body.length);
         sendRaw(msg, null);
     }
 
@@ -312,6 +366,11 @@ public final class TableLink {
         try {
             sendRaw(new byte[] {(byte) BYE, 0, '{', '}'}, null);
         } catch (IOException ignored) { }
+        closeBytes();
+    }
+
+    /** Close an opaque room without a draft BYE frame. */
+    public void closeBytes() {
         closed = true;
         stopPing();
         ws.sendClose(WebSocket.NORMAL_CLOSURE, "bye");

@@ -22,6 +22,7 @@ import static forge.mtga.fd.FrontDoor.obj;
  * moves the same Constructed rank (the client shows one), see coordinator/src/rank.ts.
  */
 final class PlayQueues {
+    static final String CUSTOM_COMMANDER = "CustomPlay_Commander";
     enum Mode {
         BOT("BotPlay", "bot-", "Unranked", "Bot Play"), CASUAL("CasualPlay", "casual-", "Unranked", "Casual Play"),
         RANKED("RankedPlay", "ranked-", "Ranked", "Ranked"),
@@ -107,46 +108,60 @@ final class PlayQueues {
     JsonArray queueConfig() { return queueConfig(java.util.EnumSet.allOf(Mode.class)); }
 
     /** The same for the modes this start can play (offline: Bot Play only; the others need the matchmaking server). */
-    JsonArray queueConfig(java.util.Set<Mode> modes) {
+    JsonArray queueConfig(java.util.Set<Mode> modes) { return queueConfig(modes, false); }
+
+    JsonArray queueConfig(java.util.Set<Mode> modes, boolean customCommander) {
         JsonArray q = new JsonArray();
         for (Mode m : Mode.values()) {
             if (!modes.contains(m)) continue;
             for (String f : formats(m)) {
                 String ev = eventName(m, f);
-                q.add(obj("Id", queueId(m, f), "QueueType", queueType(m, f), "LocTitle", "Events/Event_Title_" + ev,
-                        "EventNameBO1", ev, "EventNameBO3", hasBo3(m, f) ? ev + BO3 : null, "DeckSizeBO1", null, "DeckSizeBO3", null,
-                        "SideBoardBO1", null, "SideBoardBO3", null, "Tags", new JsonArray()));
+                q.add(queueEntry(queueId(m, f), queueType(m, f), ev, hasBo3(m, f)));
             }
         }
+        if (customCommander) q.add(queueEntry("custom-commander", "Brawl", CUSTOM_COMMANDER, false));
         return q;
+    }
+
+    private static JsonObject queueEntry(String id, String type, String event, boolean bo3) {
+        return obj("Id", id, "QueueType", type, "LocTitle", "Events/Event_Title_" + event,
+                "EventNameBO1", event, "EventNameBO3", bo3 ? event + BO3 : null, "DeckSizeBO1", null, "DeckSizeBO3", null,
+                "SideBoardBO1", null, "SideBoardBO3", null, "Tags", new JsonArray());
     }
 
     /** EventInfoV3 entries for EventGetActiveEventsV2.Events. */
     JsonArray eventInfos() { return eventInfos(java.util.EnumSet.allOf(Mode.class)); }
 
-    JsonArray eventInfos(java.util.Set<Mode> modes) {
+    JsonArray eventInfos(java.util.Set<Mode> modes) { return eventInfos(modes, false); }
+
+    JsonArray eventInfos(java.util.Set<Mode> modes, boolean customCommander) {
         JsonArray out = new JsonArray();
         int priority = 200;
         for (Mode m : Mode.values()) {
             if (!modes.contains(m)) continue;
             for (String f : formats(m)) for (boolean bo3 : hasBo3(m, f) ? new boolean[] {false, true} : new boolean[] {false}) {
                 String name = eventName(m, f) + (bo3 ? BO3 : "");
-                JsonObject data = obj(
-                        "TitleRankText", obj("LocKey", "Events/Event_Title_" + name),
-                        "DescriptionText", obj("LocKey", "Events/Event_Desc_" + name),
-                        "ResignWidget", obj(), "MainButtonWidget", obj(),
-                        "SelectedDeckWidget", obj("DeckButtonBehavior", "Editable", "ShowCopyDeckButton", false));
-                JsonObject ux = obj("PublicEventName", name, "DisplayPriority", priority++, "PrioritizeBannerIfPlayerHasToken", false,
-                        "Parameters", obj(), "Group", "", "EventBladeBehavior", "Queue", "DynamicFilterTagIds", new JsonArray(),
-                        "DeckSelectFormat", f, "FactionSealedUXInfo", new JsonArray(), "Prizes", obj(),
-                        "EventComponentData", data, "Joinability", "Open");
-                out.add(obj("InternalEventName", name, "EventState", "Active", "FormatType", "Constructed",
-                        "StartTime", "2020-01-01T00:00:00Z", "LockedTime", "2099-01-01T00:00:00Z", "ClosedTime", "2099-01-01T00:00:00Z",
-                        "Flags", flags(m), "PastEntries", obj(), "EntryFees", new JsonArray(), "EventTags", new JsonArray(),
-                        "EventUXInfo", ux, "WinCondition", bo3 ? "BestOf3" : "SingleElimination"));
+                out.add(eventInfo(name, f, priority++, flags(m), bo3));
             }
         }
+        if (customCommander) out.add(eventInfo(CUSTOM_COMMANDER, COMMANDER, priority, new JsonArray(), false));
         return out;
+    }
+
+    private static JsonObject eventInfo(String name, String format, int priority, JsonArray flags, boolean bo3) {
+        JsonObject data = obj(
+                "TitleRankText", obj("LocKey", "Events/Event_Title_" + name),
+                "DescriptionText", obj("LocKey", "Events/Event_Desc_" + name),
+                "ResignWidget", obj(), "MainButtonWidget", obj(),
+                "SelectedDeckWidget", obj("DeckButtonBehavior", "Editable", "ShowCopyDeckButton", false));
+        JsonObject ux = obj("PublicEventName", name, "DisplayPriority", priority, "PrioritizeBannerIfPlayerHasToken", false,
+                "Parameters", obj(), "Group", "", "EventBladeBehavior", "Queue", "DynamicFilterTagIds", new JsonArray(),
+                "DeckSelectFormat", format, "FactionSealedUXInfo", new JsonArray(), "Prizes", obj(),
+                "EventComponentData", data, "Joinability", "Open");
+        return obj("InternalEventName", name, "EventState", "Active", "FormatType", "Constructed",
+                "StartTime", "2020-01-01T00:00:00Z", "LockedTime", "2099-01-01T00:00:00Z", "ClosedTime", "2099-01-01T00:00:00Z",
+                "Flags", flags, "PastEntries", obj(), "EntryFees", new JsonArray(), "EventTags", new JsonArray(),
+                "EventUXInfo", ux, "WinCondition", bo3 ? "BestOf3" : "SingleElimination");
     }
 
     private static JsonArray flags(Mode m) {
