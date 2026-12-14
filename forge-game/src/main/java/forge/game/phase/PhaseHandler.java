@@ -39,6 +39,7 @@ import forge.game.player.PlayerCollection;
 import forge.game.player.PlayerView;
 import forge.game.replacement.ReplacementResult;
 import forge.game.replacement.ReplacementType;
+import forge.game.replacement.ReplacementLayer;
 
 import forge.game.spellability.SpellAbility;
 import forge.game.staticability.StaticAbilityNoCleanupDamage;
@@ -1029,6 +1030,22 @@ public class PhaseHandler implements IHasForgeLog {
             return nextTurnLead();
         }
         return extraTurns.peek().getPlayer();
+    }
+
+    /** Read-only turn preview. A pending replacement may consume a turn or require a choice. */
+    public final Player getNextTurnForDisplay() {
+        if (playerTurn == null || game.isGameOver()) return null;
+        Player next = getNextTurn();
+        if (next == null || !next.isInGame()) return null;
+        for (Player taking : next.getSharedTeam()) {
+            final Map<AbilityKey, Object> params = AbilityKey.mapFromAffected(taking);
+            params.put(AbilityKey.ExtraTurn, extraTurns.size() > 1);
+            for (ReplacementLayer layer : ReplacementLayer.values()) {
+                if (!game.getReplacementHandler().getReplacementList(ReplacementType.BeginTurn, params, layer).isEmpty())
+                    return null;
+            }
+        }
+        return next;
     }
 
     public final ExtraTurn addExtraTurn(final Player player) {

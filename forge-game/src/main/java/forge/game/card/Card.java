@@ -177,6 +177,7 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
     private Map<StaticAbility, CardPlayOption> mayPlay = Maps.newHashMap();
 
     private final Map<Long, PlayerCollection> mayLook = Maps.newHashMap();
+    private final Set<Long> publicLook = Sets.newHashSet();
     private final PlayerCollection mayLookFaceDownExile = new PlayerCollection();
     private final PlayerCollection mayLookTemp = new PlayerCollection();
 
@@ -3778,6 +3779,12 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
     }
 
     public final void addMayLookAt(final long timestamp, final Iterable<Player> list) {
+        addMayLookAt(timestamp, list, false);
+    }
+
+    public final void addMayLookAt(final long timestamp, final Iterable<Player> list, boolean publiclyRevealed) {
+        if (publiclyRevealed) publicLook.add(timestamp);
+        else publicLook.remove(timestamp);
         PlayerCollection plist = new PlayerCollection(list);
         mayLook.put(timestamp, plist);
         if (isFaceDown() && isInZone(ZoneType.Exile)) {
@@ -3787,9 +3794,14 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
     }
 
     public final void removeMayLookAt(final long timestamp) {
+        publicLook.remove(timestamp);
         if (mayLook.remove(timestamp) != null) {
             updateMayLook();
         }
+    }
+
+    public final boolean isPubliclyRevealed() {
+        return !publicLook.isEmpty();
     }
 
     public final void addMayLookTemp(final Player player) {

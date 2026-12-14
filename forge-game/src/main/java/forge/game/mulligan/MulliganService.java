@@ -26,6 +26,10 @@ public class MulliganService {
         runPostMulligans();
     }
 
+    public static boolean firstMulliganFree(Game game) {
+        return game.getRegisteredPlayers().size() > 2 || game.getRules().hasAppliedVariant(GameType.Brawl);
+    }
+
     private void initializeMulligans() {
         List<Player> whoCanMulligan = Lists.newArrayList(game.getPlayers());
         int offset = whoCanMulligan.indexOf(firstPlayer);
@@ -34,7 +38,7 @@ public class MulliganService {
             whoCanMulligan.add(whoCanMulligan.remove(0));
         }
 
-        boolean firstMullFree = game.getPlayers().size() > 2 || game.getRules().hasAppliedVariant(GameType.Brawl);
+        boolean firstMullFree = firstMulliganFree(game);
 
         for (Player player : whoCanMulligan) {
             MulliganDefs.MulliganRule rule = StaticData.instance().getMulliganRule();

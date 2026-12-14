@@ -692,32 +692,40 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
             sa.getActivatingPlayer().addController(sa.getControlledByPlayer().getLeft(), sa.getControlledByPlayer().getRight());
         }
 
-        if (thisHasFizzled) { // Fizzle
-            if (sa.isBestow()) {
-                // 702.102e: if its target is illegal, the effect making it an Aura spell ends.
-                // It continues resolving as a creature spell.
-                source.unanimateBestow();
-                SpellAbility first = source.getFirstSpellAbility();
-                // need to set activating player
-                first.setActivatingPlayer(sa.getActivatingPlayer());
-                game.fireEvent(new GameEventCardStatsChanged(source));
-                AbilityUtils.resolve(first);
-            } else if (sa.isMutate()) {
-                SpellAbility first = source.getFirstSpellAbility();
-                // need to set activating player
-                first.setActivatingPlayer(sa.getActivatingPlayer());
-                game.fireEvent(new GameEventCardStatsChanged(source));
-                AbilityUtils.resolve(first);
+        boolean departed = false;
+        try {
+            if (thisHasFizzled) { // Fizzle
+                if (sa.isBestow()) {
+                    // 702.102e: if its target is illegal, the effect making it an Aura spell ends.
+                    // It continues resolving as a creature spell.
+                    source.unanimateBestow();
+                    SpellAbility first = source.getFirstSpellAbility();
+                    // need to set activating player
+                    first.setActivatingPlayer(sa.getActivatingPlayer());
+                    game.fireEvent(new GameEventCardStatsChanged(source));
+                    AbilityUtils.resolve(first);
+                } else if (sa.isMutate()) {
+                    SpellAbility first = source.getFirstSpellAbility();
+                    // need to set activating player
+                    first.setActivatingPlayer(sa.getActivatingPlayer());
+                    game.fireEvent(new GameEventCardStatsChanged(source));
+                    AbilityUtils.resolve(first);
+                }
+            } else if (sa.getApi() != null) {
+                AbilityUtils.handleRemembering(sa);
+                AbilityUtils.resolve(sa);
+                final Map<AbilityKey, Object> runParams = AbilityKey.mapFromCard(source);
+                runParams.put(AbilityKey.SpellAbility, sa);
+                game.getTriggerHandler().runTrigger(TriggerType.AbilityResolves, runParams, false);
+            } else {
+                sa.resolve();
+                // do creatures ETB from here?
             }
-        } else if (sa.getApi() != null) {
-            AbilityUtils.handleRemembering(sa);
-            AbilityUtils.resolve(sa);
-            final Map<AbilityKey, Object> runParams = AbilityKey.mapFromCard(source);
-            runParams.put(AbilityKey.SpellAbility, sa);
-            game.getTriggerHandler().runTrigger(TriggerType.AbilityResolves, runParams, false);
-        } else {
-            sa.resolve();
-            // do creatures ETB from here?
+        } catch (forge.game.player.PlayerDecisionCancelled left) {
+            // Player loss has already removed this spell or ability. A surviving controller's
+            // spell instead needs its own continuation rule for the missing decision.
+            if (left.player() != sa.getActivatingPlayer() || getInstanceMatchingSpellAbilityID(sa) != null) throw left;
+            departed = true;
         }
 
         // Change controller back if it was changed
@@ -728,7 +736,7 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
             sa.setManaCostBeingPaid(null);
         }
 
-        game.fireEvent(new GameEventSpellResolved(sa, thisHasFizzled));
+        if (!departed) game.fireEvent(new GameEventSpellResolved(sa, thisHasFizzled));
 
         game.getAction().checkStaticAbilities();
 
