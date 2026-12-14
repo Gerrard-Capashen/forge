@@ -219,8 +219,10 @@ public final class CommanderFriendInvitesFixture {
                     var endpoint = CommanderTransport.relayEndpoint(direct.pin());
                     rejects(() -> new CommanderLobbyClient(endpoint, relay.lobbyPort(), direct.credential(), FP, "Unbound"), "matching friend");
                     var wrong = CommanderInviteCrypto.keys("Ed25519").getPrivate();
-                    rejects(() -> new CommanderLobbyClient(endpoint, relay.lobbyPort(), direct.credential(), FP, "Unbound", wrong),
-                            "friend acceptance key");
+                    for (int retry = 0; retry < 2; retry++) {
+                        rejects(() -> new CommanderLobbyClient(endpoint, relay.lobbyPort(), direct.credential(), FP, "Unbound", wrong),
+                                "friend acceptance key");
+                    }
                     var client = new CommanderLobbyClient(endpoint, relay.lobbyPort(), direct.credential(), FP, "Guest " + slot, seat.possession());
                     guests.add(client);
                     client.deck(decks.get(slot - 1));

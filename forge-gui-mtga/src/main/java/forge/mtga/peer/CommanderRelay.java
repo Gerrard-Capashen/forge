@@ -20,6 +20,7 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
@@ -259,10 +260,23 @@ final class CommanderRelay implements AutoCloseable {
         } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
             throw new IOException("The host is not ready. Check the private room status.");
         }
+        var key = new Key(ticket.slot(), channel);
+        var previous = streams.get(key);
+        if (previous != null) {
+            // A rejected TLS attachment or quick lobby re-entry can close its local socket
+            // just before this one arrives. Wait outside the relay lock for CLOSE to be sent.
+            try {
+                previous.retired.get(1, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while waiting for the previous relay channel.");
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
+                throw new IOException("Relay channel already attached");
+            }
+        }
         Stream stream;
         synchronized (this) {
             if (ended || link != current.opened || link.isClosed()) throw new IOException("The relay connection closed.");
-            var key = new Key(ticket.slot(), channel);
             if (streams.containsKey(key)) throw new IOException("Relay channel already attached");
             stream = new Stream(key, RANDOM.nextLong(), socket, link);
             streams.put(key, stream);
@@ -308,7 +322,9 @@ final class CommanderRelay implements AutoCloseable {
         if (type == DATA && body.length > HEADER) {
             if (!stream.incoming.offer(body)) stream.stop(true);
         } else if (type == CLOSE && body.length == HEADER) {
-            // Preserve the final TLS records before closing the local socket.
+            // Release the channel now that the peer closed it. The old socket can drain its
+            // final TLS records independently, even if an ordered OPEN follows this CLOSE.
+            stream.retire();
             if (!stream.incoming.offer(body)) stream.stop(false);
         }
     }
@@ -319,6 +335,7 @@ final class CommanderRelay implements AutoCloseable {
         private final Socket socket;
         private final TableLink connection;
         private final AtomicBoolean stopped = new AtomicBoolean();
+        private final CompletableFuture<Void> retired = new CompletableFuture<>();
         private final ArrayBlockingQueue<byte[]> incoming = new ArrayBlockingQueue<>(32);
         Stream(Key key, long nonce, Socket socket, TableLink connection) {
             this.key = key;
@@ -368,13 +385,18 @@ final class CommanderRelay implements AutoCloseable {
                 // Do not hold the WebSocket callback or the room lock while flushing a close.
                 PrivateMatchHost.daemon("commander-relay-stream-close", () -> {
                     try { send(CLOSE, new byte[0], 0); } catch (IOException ignored) { }
-                    finally { streams.remove(key, this); }
+                    finally { retire(); }
                 });
-            } else streams.remove(key, this);
+            } else retire();
             if (ticket.host()) routes.remove(socket.getLocalPort());
             closeSocket(socket);
             incoming.clear();
             incoming.offer(new byte[HEADER]);
+        }
+
+        void retire() {
+            streams.remove(key, this);
+            retired.complete(null);
         }
     }
 
