@@ -2232,7 +2232,7 @@ public final class ForgeBackend implements GameBackend {
      * grpIds, answered by the one clicked); each room's ability text starts with its name. Null if the dungeon or a room is not in the
      * client's card database, or the client cancelled (the AI's pick is used then).
      */
-    SpellAbility askRoom(SpellAbility sa, List<SpellAbility> rooms) {
+    SpellAbility askRoom(List<SpellAbility> rooms) {
         Card dungeon = rooms.get(0).getHostCard();
         int dungeonGrp = db.grpId(dungeon.getName());
         if (dungeonGrp == 0) return null;
@@ -2242,15 +2242,15 @@ public final class ForgeBackend implements GameBackend {
             if (id != 0) byAbility.put(id, room);
         }
         if (byAbility.size() != rooms.size()) return null;
-        Card host = sa.getHostCard();
+        // Arena renders the room choices from the dungeon card in the command zone.
         GREToClientMessage.Builder req = req(GREMessageType.GREMessageType_SelectNReq);
         com.wizards.mtga.gre.SelectNReq.Builder sn = req.getSelectNReqBuilder().setMinSel(1).setMaxSel(1)
                 .setContext(com.wizards.mtga.gre.SelectionContext.SelectionContext_Resolution)
                 .setListType(com.wizards.mtga.gre.SelectionListType.SelectionListType_Dynamic)
-                .setIdType(com.wizards.mtga.gre.IdType.IdType_AbilityGrpId).setSourceId(iid(host)).addAllIds(byAbility.keySet());
+                .setIdType(com.wizards.mtga.gre.IdType.IdType_AbilityGrpId).setSourceId(iid(dungeon)).addAllIds(byAbility.keySet());
         sn.getPromptBuilder().setPromptId(PROMPT_CHOOSE_OPTIONS);
         req.getPromptBuilder().setPromptId(PROMPT_CHOOSE_OPTIONS);
-        System.out.println("[mtga] asking dungeon room " + byAbility.keySet() + " for " + host);
+        System.out.println("[mtga] asking dungeon room " + byAbility.keySet() + " for " + dungeon);
         sendRequest(req);
         ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_SelectNResp, ClientMessageType.ClientMessageType_CancelActionReq));
         if (r.getType() != ClientMessageType.ClientMessageType_SelectNResp) return null;
@@ -5183,7 +5183,7 @@ public final class ForgeBackend implements GameBackend {
         @Override
         public SpellAbility chooseSingleSpellForEffect(List<SpellAbility> spells, SpellAbility sa, String title, Map<String, Object> params) {
             if (live() && sa != null && sa.getApi() == forge.game.ability.ApiType.Venture && spells.size() > 1) {
-                SpellAbility room = askRoom(sa, spells);
+                SpellAbility room = askRoom(spells);
                 if (room != null) return room;
             }
             return super.chooseSingleSpellForEffect(spells, sa, title, params);
