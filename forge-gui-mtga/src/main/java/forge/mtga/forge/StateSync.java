@@ -1706,6 +1706,7 @@ public final class StateSync {
     }
 
     GameStateMessage.Builder diff(boolean playStage, boolean force, boolean advanceState) {
+        if (!force && game.getAction().isStaticAbilityStateUnsettled()) return null;
         Snapshot s = snapshot();
         if (!force && inTransit(s) && ++unstable < 50) return null;
         unstable = 0;

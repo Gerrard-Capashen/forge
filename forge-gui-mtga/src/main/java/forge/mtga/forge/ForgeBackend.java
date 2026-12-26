@@ -138,6 +138,7 @@ public final class ForgeBackend implements GameBackend {
     /** The winning team of each game of the match so far (0 = draw). */
     private final List<Integer> gameWinners = new ArrayList<>();
     private boolean introSent, playStageSent;
+    private final Runnable publishSettledStaticState = this::publishSettledStaticState;
     /** A game of this match reached this client (unlike introSent, never reset between games): leaving from here on concedes. */
     private volatile boolean played;
     /** This seat's keep/mulligan question is out and unanswered (the second seat's goes out with the opening state). */
@@ -568,6 +569,12 @@ public final class ForgeBackend implements GameBackend {
         // The deaths that follow (and life changes, counters...) belong to the same frame; mass moves out of the graveyard
         // or into exile during a resolving effect ("exile all graveyards") are one diff too, not one per card.
         if (sync.holdForBatch(ev)) return;
+        // Several layer operations fire change notifications while other effects are still cleared.
+        // Keep the event hints above, but read the board only once the outer real-board pass settles.
+        if (game.getAction().isStaticAbilityStateUnsettled()) {
+            game.getAction().afterStaticAbilities(publishSettledStaticState);
+            return;
+        }
         if (Boolean.getBoolean("mtga.debugEv")) System.out.println("[mtga] DEBUG event " + ev.getClass().getSimpleName() + " resolving=" + game.getStack().isResolving());
         if (ev instanceof forge.game.event.GameEventSpellAbilityCast && !game.getStack().isEmpty()) {
             // a trigger of the combat damage (Ragavan) must not appear together with the damage animation
@@ -586,6 +593,11 @@ public final class ForgeBackend implements GameBackend {
             // Forge runs steps without pause when nobody stops; give the client's phase ladder time to show each step.
             try { Thread.sleep(STEP_DELAY_MS); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
         }
+    }
+
+    private void publishSettledStaticState() {
+        if (!introSent || batching || hosted != null && game.getPlayers().stream().anyMatch(Player::hasLost)) return;
+        sendDiff(false, false);
     }
 
     /** Pause after each step change the client did not stop at (-Dmtga.stepdelay=ms, ForgeMtgaMain default 150). */
