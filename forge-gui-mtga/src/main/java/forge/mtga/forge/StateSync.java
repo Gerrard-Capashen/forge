@@ -1,5 +1,6 @@
 package forge.mtga.forge;
 
+import com.google.protobuf.UnknownFieldSet;
 import com.wizards.mtga.gre.AnnotationInfo;
 import com.wizards.mtga.gre.AnnotationType;
 import com.wizards.mtga.gre.CardColor;
@@ -67,6 +68,7 @@ import java.util.function.ToIntFunction;
  * Must be called on the Forge game thread.
  */
 public final class StateSync {
+    static final int RAD_COUNTERS_FIELD = 51097;
     public static final int HUMAN_SEAT = 1, AI_SEAT = 2;
     static final int Z_REVEALED = 25, Z_COMMAND = 26, Z_STACK = 27, Z_BF = 28, Z_EXILE = 29, Z_LIMBO = 30,
             Z_REVEALED_OPP = 24, Z_PHASED_OUT = 23, Z_SIDEBOARD = 34, Z_SIDEBOARD_OPP = 44;
@@ -519,6 +521,10 @@ public final class StateSync {
                     .setControllerType(ControllerType.ControllerType_Player)
                     .setMulliganCount(mulligans[seat])
                     .setTurnNumber(p.getTurn());
+            int rad = p.getCounters(forge.game.card.CounterEnumType.RAD);
+            // Arena's CounterType has no rad entry. A replacement row without this field clears the badge.
+            if (rad > 0)
+                pi.mergeUnknownFields(UnknownFieldSet.newBuilder().mergeVarintField(RAD_COUNTERS_FIELD, rad).build());
             if (mulliganPending[seat]) pi.setPendingMessageType(com.wizards.mtga.gre.ClientMessageType.ClientMessageType_MulliganResp);
             else if (startPending[seat]) pi.setPendingMessageType(com.wizards.mtga.gre.ClientMessageType.ClientMessageType_ChooseStartingPlayerResp);
             for (PoolMana pm : pool(p)) {
