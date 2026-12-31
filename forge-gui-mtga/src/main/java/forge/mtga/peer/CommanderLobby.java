@@ -245,7 +245,8 @@ final class CommanderLobby implements AutoCloseable {
                     var occupant = roster.get(logicalIndex);
                     var seat = occupant.deck();
                     var cosmetics = slots[occupant.lobbySlot() - 1].cosmetics;
-                    projected.add(new PlayerInfo(seat.name(), seat.commanders().stream().map(db::grpId).toList(),
+                    projected.add(new PlayerInfo(seat.name(), seat.commanders().stream()
+                            .map(name -> seat.overrides().getOrDefault(name, db.grpId(name))).toList(),
                             logicalIndex + 1, !occupant.human(), cosmetics.avatar(), cosmetics.sleeve()));
                 }
                 launch = new Launch(i + 1, match.invite(i + 1), List.copyOf(projected));

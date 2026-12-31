@@ -85,8 +85,10 @@ public final class CommanderLobbyFixture {
             int logicalSeat = (int)layout.substring(0, index + 1).chars().filter(slot -> slot != '-').count();
             String name = index == 0 ? "Host" : kind == 'H' ? "Guest " + (index + 1) : names.get(logicalSeat);
             var vanity = kind == 'A' ? CommanderLobby.Cosmetics.DEFAULT : cosmetics(index);
-            expected.add(new CommanderLobby.PlayerInfo(name, choices.get(index).command().keySet().stream()
-                    .map(db::grpId).toList(), logicalSeat, kind == 'A', vanity.avatar(), vanity.sleeve()));
+            var choice = choices.get(index);
+            expected.add(new CommanderLobby.PlayerInfo(name, choice.command().keySet().stream()
+                    .map(card -> choice.printings().getOrDefault(card, db.grpId(card))).toList(),
+                    logicalSeat, kind == 'A', vanity.avatar(), vanity.sleeve()));
         }
         return expected;
     }
@@ -242,6 +244,7 @@ public final class CommanderLobbyFixture {
                 if (layout.equals("HAAA")) checkAiProfiles(lobby);
                 var zones = new HashMap<Integer, ZoneInfo>();
                 for (var zone : state.getZonesList()) zones.put(zone.getZoneId(), zone);
+                var choice = choices.get(index == 0 ? 0 : guests.get(index - 1).slot - 1);
                 int ownHand = 0;
                 for (var object : state.getGameObjectsList()) {
                     ZoneInfo zone = zones.get(object.getZoneId());
@@ -249,8 +252,12 @@ public final class CommanderLobbyFixture {
                     if (zone.getType() == ZoneType.ZoneType_Library
                             || zone.getType() == ZoneType.ZoneType_Hand && zone.getOwnerSeatId() != 1)
                         check(object.getGrpId() == 0, "hidden opening card leaked");
-                    if (zone.getType() == ZoneType.ZoneType_Hand && zone.getOwnerSeatId() == 1 && object.getGrpId() != 0)
+                    if (zone.getType() == ZoneType.ZoneType_Hand && zone.getOwnerSeatId() == 1 && object.getGrpId() != 0) {
                         ownHand++;
+                        String card = db.name(object.getGrpId());
+                        check(object.getGrpId() == choice.printings().getOrDefault(card, object.getGrpId()),
+                                "opening hand did not use the chosen printing for " + card);
+                    }
                 }
                 check(ownHand == 7, "own opening hand not visible");
                 var prompt = wire.next(MULLIGAN);
@@ -512,7 +519,8 @@ public final class CommanderLobbyFixture {
         artListener(db);
         var decks = new CommanderDecks(db);
         var plains = imported(decks, "Private deck one", "Isamaru, Hound of Konda", "Plains");
-        var swamp = imported(decks, "Private deck two", "Yargle, Glutton of Urborg", "Swamp");
+        String yargle = "Yargle, Glutton of Urborg";
+        var swamp = decks.fromArena("Commander\n1 " + yargle + " (DAR) 113\nDeck\n99 Swamp (DMU) 268");
         var red = imported(decks, "Private deck three", "Krenko, Mob Boss", "Mountain");
         var preset = preset(decks);
         invalid(() -> imported(decks, "Invalid commander", "Plains", "Plains"), "illegal commander");
@@ -525,10 +533,26 @@ public final class CommanderLobbyFixture {
         check(partners.seat("Partners").commanders().size() == 2, "partner commanders collapsed");
         var saved = new JsonObject();
         saved.add("Summary", CommanderLobby.JSON.fromJson("{\"Name\":\"Saved deck\"}", JsonObject.class));
-        saved.add("Deck", CommanderLobby.JSON.fromJson("{\"MainDeck\":[{\"cardId\":" + db.grpId("Plains")
-                + ",\"quantity\":99}],\"CommandZone\":[{\"cardId\":" + db.grpId("Isamaru, Hound of Konda")
+        int selectedPlains = db.printingId("Plains", "DMU", "262");
+        check(selectedPlains > 0 && selectedPlains != db.grpId("Plains"), "need a non-default Plains printing");
+        check(swamp.printings().containsKey("Swamp"), "need a recognized Swamp printing for guest submission");
+        int selectedYargle = db.printingId(yargle, "DAR", "113");
+        check(selectedYargle > 0 && selectedYargle != db.grpId(yargle)
+                && swamp.printings().getOrDefault(yargle, 0) == selectedYargle, "need a non-default commander printing");
+        saved.add("Deck", CommanderLobby.JSON.fromJson("{\"MainDeck\":[{\"cardId\":" + selectedPlains
+                + ",\"quantity\":52},{\"cardId\":" + db.grpId("Plains")
+                + ",\"quantity\":47}],\"CommandZone\":[{\"cardId\":" + db.grpId("Isamaru, Hound of Konda")
                 + ",\"quantity\":1}]}", JsonObject.class));
-        check(decks.fromSaved(saved).command().equals(plains.command()), "native saved deck format");
+        var savedChoice = decks.fromSaved(saved);
+        check(savedChoice.command().equals(plains.command()) && savedChoice.main().equals(plains.main()), "native saved deck format");
+        check(savedChoice.seat("Host").overrides().get("Plains") == selectedPlains, "first saved printing lost");
+        var badChoice = new CommanderDecks.Choice("Untrusted printings", plains.main(), plains.command(),
+                Map.of(), null, Map.of("Plains", db.grpId("Swamp"), "Island", db.grpId("Island")));
+        check(decks.validate(badChoice).printings().isEmpty(), "mismatched or unrelated printing accepted");
+        var oldJson = CommanderLobby.JSON.toJsonTree(plains).getAsJsonObject();
+        oldJson.remove("printings");
+        check(decks.validate(CommanderLobby.JSON.fromJson(oldJson, CommanderDecks.Choice.class)).printings().isEmpty(),
+                "legacy guest deck did not retain default printing behavior");
         Path deckDirectory = Files.createTempDirectory("commander-collection-");
         var collection = new forge.mtga.fd.DeckStore(deckDirectory.toFile());
         String originalId = "098c96e9-bfaa-4cfe-a125-b907f216b966";
@@ -550,6 +574,9 @@ public final class CommanderLobbyFixture {
         }
         var arena = decks.fromArena("Commander\n1 Isamaru, Hound of Konda (CHK) 19\n\nDeck\n52 Plains (DMU) 262\n47 Plains");
         check(arena.main().equals(plains.main()) && arena.command().equals(plains.command()), "Arena sections and printing hints");
+        check(arena.printings().equals(Map.of("Plains", selectedPlains)), "exact Arena printing or fallback incorrect");
+        var forgeImport = decks.fromText("[metadata]\nName=Printed lands\n[Commander]\n1 Isamaru, Hound of Konda\n[Main]\n99 Plains|DMU|[262]");
+        check(forgeImport.printings().getOrDefault("Plains", 0) == selectedPlains, "explicit Forge printing lost");
         check(decks.fromArena("Commander\n1 Thrasios, Triton Hero\n1 Tymna the Weaver\nDeck\n98 Island")
                 .command().equals(partners.command()), "Arena partner commanders");
         invalid(() -> decks.fromArena("Commander\n1 Isamaru, Hound of Konda\nDeck\n99 Not a card"), "does not recognize");
@@ -582,7 +609,7 @@ public final class CommanderLobbyFixture {
         } finally { localDoor.stop(); }
         pregame(db, plains);
         for (String layout : List.of("HA--", "HAAA", "HHAA", "H-HA", "HHHA", "HHHH"))
-            match(db, List.of(plains, swamp, red, preset), layout);
+            match(db, List.of(savedChoice, swamp, red, preset), layout);
         if (args.length > 2 && args[2].startsWith("ws://")) {
             for (String layout : List.of("HHAA", "H-HA", "HHHA", "HHHH"))
                 match(db, List.of(plains, swamp, red, preset), layout, null, args[2]);

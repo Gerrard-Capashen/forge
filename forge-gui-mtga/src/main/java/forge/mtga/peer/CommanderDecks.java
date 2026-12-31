@@ -32,7 +32,6 @@ import java.util.regex.Pattern;
 final class CommanderDecks {
     private static final List<DeckSection> SECTIONS =
             List.of(DeckSection.Main, DeckSection.Commander, DeckSection.Sideboard);
-    private static final List<String> ARENA_SECTIONS = List.of("MainDeck", "CommandZone", "Sideboard");
     private static final Pattern ARENA_CARD = Pattern.compile(
             "^(\\d+)x?\\s+(.+?)(?:\\s+\\(([A-Za-z0-9]+)\\)\\s+(\\S+))?$");
     private final CardDb db;
@@ -41,10 +40,14 @@ final class CommanderDecks {
     CommanderDecks(CardDb db) { this.db = db; }
 
     record Choice(String name, Map<String, Integer> main, Map<String, Integer> command,
-                  Map<String, Integer> side, String companion) {
+                  Map<String, Integer> side, String companion, Map<String, Integer> printings) {
+        Choice(String name, Map<String, Integer> main, Map<String, Integer> command, Map<String, Integer> side, String companion) {
+            this(name, main, command, side, companion, Map.of());
+        }
+
         private Contents contents() { return new Contents(main, command, side, companion); }
         ForgeMatch.Seat seat(String player) {
-            return new ForgeMatch.Seat(player, main, Map.of(), side, companion, List.copyOf(command.keySet()));
+            return new ForgeMatch.Seat(player, main, printings, side, companion, List.copyOf(command.keySet()));
         }
 
         String description() {
@@ -110,28 +113,39 @@ final class CommanderDecks {
                 throw new IllegalArgumentException("This lobby cannot import the " + section + " deck section");
         }
         var piles = new java.util.ArrayList<Map<String, Integer>>();
+        var printings = new LinkedHashMap<String, Integer>();
         for (DeckSection section : SECTIONS) {
             var rows = sections.getOrDefault(section.name(), List.of());
-            int expected = CardPool.processCardList(rows).stream().mapToInt(card -> count(card.getRight())).sum();
+            var requests = CardPool.processCardList(rows);
+            int expected = requests.stream().mapToInt(card -> count(card.getRight())).sum();
             var counts = new LinkedHashMap<String, Integer>();
             for (var entry : CardPool.fromCardList(rows))
                 counts.merge(entry.getKey().getName(), entry.getValue(), Integer::sum);
             if (counts.values().stream().mapToInt(Integer::intValue).sum() != expected)
                 throw new IllegalArgumentException("Unrecognized card or printing in the " + section + " section");
+            for (var row : requests) {
+                String spec = row.getLeft();
+                if (forge.card.CardDb.CardRequest.fromString(spec).edition == null) continue;
+                var card = StaticData.instance().getCommonCards().getCard(spec);
+                if (card != null) rememberPrinting(printings, card.getName(), db.printingId(card.getName(), card.getEdition(), card.getCollectorNumber()));
+            }
             piles.add(counts);
         }
-        return validate(new Choice(parsed.getName(), piles.get(0), piles.get(1), piles.get(2), null));
+        return validate(new Choice(parsed.getName(), piles.get(0), piles.get(1), piles.get(2), null, printings));
     }
 
     Choice fromSaved(JsonObject saved) {
         if (saved == null) throw new IllegalArgumentException("That saved deck is no longer in this collection. Refresh the list.");
         var deck = saved.getAsJsonObject("Deck");
-        var piles = ARENA_SECTIONS.stream().map(section -> savedPile(deck, section)).toList();
-        var companion = savedPile(deck, "Companions");
+        var printings = new LinkedHashMap<String, Integer>();
+        var main = savedPile(deck, "MainDeck", printings);
+        var side = savedPile(deck, "Sideboard", printings);
+        var companion = savedPile(deck, "Companions", printings);
+        var command = savedPile(deck, "CommandZone", printings);
         if (companion.values().stream().mapToInt(Integer::intValue).sum() > 1)
             throw new IllegalArgumentException("Only one companion is allowed");
         return validate(new Choice(saved.getAsJsonObject("Summary").get("Name").getAsString(),
-                piles.get(0), piles.get(1), piles.get(2), companion.keySet().stream().findFirst().orElse(null)));
+                main, command, side, companion.keySet().stream().findFirst().orElse(null), printings));
     }
 
     boolean hasCommander(JsonObject saved) {
@@ -143,6 +157,7 @@ final class CommanderDecks {
         var main = new LinkedHashMap<String, Integer>();
         var command = new LinkedHashMap<String, Integer>();
         var side = new LinkedHashMap<String, Integer>();
+        var printings = new LinkedHashMap<String, Integer>();
         Map<String, Integer> pile = null;
         String companion = null;
         boolean companionSection = false;
@@ -170,6 +185,7 @@ final class CommanderDecks {
             }
             if (card == null) throw new IllegalArgumentException("Forge does not recognize " + label(title, "card"));
             String name = available(card.getName()).getName();
+            rememberPrinting(printings, name, db.printingId(name, row.group(3), row.group(4)));
             if (companionSection) {
                 if (quantity != 1 || companion != null) throw new IllegalArgumentException("Only one companion is allowed");
                 companion = name;
@@ -177,19 +193,25 @@ final class CommanderDecks {
                 pile.merge(name, quantity, Math::addExact);
             }
         }
-        return validate(new Choice("Imported Arena deck", main, command, side, companion));
+        return validate(new Choice("Imported Arena deck", main, command, side, companion, printings));
     }
 
-    private Map<String, Integer> savedPile(JsonObject deck, String section) {
+    private Map<String, Integer> savedPile(JsonObject deck, String section, Map<String, Integer> printings) {
         var pile = new LinkedHashMap<String, Integer>();
         if (deck.has(section)) for (var item : deck.getAsJsonArray(section)) {
             var card = item.getAsJsonObject();
             int grp = card.get("cardId").getAsInt();
             String name = db.name(grp);
             if (name == null) throw new IllegalArgumentException("Missing card data for Arena group ID " + grp);
+            rememberPrinting(printings, name, grp);
             pile.merge(name, count(card.get("quantity").getAsInt()), Math::addExact);
         }
         return pile;
+    }
+
+    private void rememberPrinting(Map<String, Integer> printings, String name, int id) {
+        int primary = db.primaryPrinting(id);
+        if (db.isDeckPrinting(primary) && name.equalsIgnoreCase(db.name(primary))) printings.putIfAbsent(name, primary);
     }
 
     Choice validate(Choice choice) {
@@ -211,7 +233,18 @@ final class CommanderDecks {
         for (DeckSection section : SECTIONS) for (var entry : deck.getOrCreate(section))
             if (format != null && !format.getFilterRules().test(entry.getKey()))
                 throw new IllegalArgumentException("Commander format does not allow " + entry.getKey().getName());
-        return new Choice(name, main, command, side, companion);
+        var printings = new LinkedHashMap<String, Integer>();
+        if (choice.printings() != null) {
+            var cards = new HashSet<>(main.keySet());
+            cards.addAll(command.keySet());
+            cards.addAll(side.keySet());
+            if (companion != null) cards.add(companion);
+            for (String card : cards) {
+                Integer id = choice.printings().get(card);
+                if (id != null) rememberPrinting(printings, card, id);
+            }
+        }
+        return new Choice(name, main, command, side, companion, Map.copyOf(printings));
     }
 
     private Map<String, Integer> add(Deck deck, DeckSection section, Map<String, Integer> cards) {
