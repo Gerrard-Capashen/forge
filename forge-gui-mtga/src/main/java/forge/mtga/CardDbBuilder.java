@@ -151,6 +151,7 @@ public final class CardDbBuilder {
             for (PaperCard pc : cards) b.add(pc);
             int pieces = b.addGamePieces();
             System.out.println("[carddb] command zone pieces: " + pieces);
+            System.out.println("[carddb] fallback token faces: " + b.addTokenFaces());
             c.commit();
             added = cards.size();
             System.out.println("[carddb] added " + added + " cards, " + b.newAbilities + " new abilities, " + b.reusedAbilities
@@ -283,6 +284,7 @@ public final class CardDbBuilder {
     static final class Builder {
         final Connection c;
         final Set<String> existingNames = new HashSet<>();
+        final Set<String> nativeTokenNames = new HashSet<>();
         /** Names with a primary, non-token row: what the client's formats and collection know. */
         final Set<String> primaryNames = new HashSet<>();
         /** Candidates are the cards that exist only as non-primary rows (instead of the cards the client lacks). */
@@ -311,6 +313,7 @@ public final class CardDbBuilder {
                         if (rs.getString(1) == null) continue;
                         String name = CardDb.plainTitle(rs.getString(1));
                         existingNames.add(name);
+                        if (rs.getInt(3) == 1) nativeTokenNames.add(name);
                         if (rs.getInt(2) == 1 && rs.getInt(3) == 0) primaryNames.add(name);
                     }
                 }
@@ -484,6 +487,38 @@ public final class CardDbBuilder {
             List<String> rooms = new ArrayList<>();
             for (int i = 0; i < refs.length; i++) if (lines.get(i).contains("—")) rooms.add(refs[i]);
             v.put("AbilityIds", String.join(",", rooms));
+        }
+
+        int addTokenFaces() throws Exception {
+            Map<String, CardRules> missing = new java.util.TreeMap<>();
+            for (CardRules token : StaticData.instance().getAllTokens().getRules().values()) {
+                var type = token.getType();
+                if (token.getSplitType() != CardSplitType.None || !(type.isCreature() || type.isArtifact() ||
+                        type.isEnchantment() || type.isLand() || type.isPlaneswalker() || type.isBattle())) continue;
+                if (!nativeTokenNames.contains(CardDb.tokenName(token.getName())))
+                    missing.putIfAbsent(CardDb.tokenKey(token), token);
+            }
+            try (Statement statement = c.createStatement()) {
+                statement.executeUpdate("create table ForgeTokenFaces (TokenKey text primary key, GrpId integer not null)");
+            }
+            try (PreparedStatement lookup = c.prepareStatement("insert into ForgeTokenFaces (TokenKey, GrpId) values (?, ?)")) {
+                for (var entry : missing.entrySet()) {
+                    CardRules token = entry.getValue();
+                    var tokenCard = new PaperCard(token, "CLB", forge.card.CardRarity.Special);
+                    int grp = nextGrp++;
+                    var values = face(tokenCard, token.getMainPart(), CardDb.tokenName(token.getName()), grp, nextArt++, false);
+                    values.put("IsToken", 1);
+                    values.put("ArtSize", 1);
+                    String typeLine = token.getType().toString().split("\\s+-\\s+", 2)[0];
+                    values.put("TypeTextId", loc("Token " + typeLine));
+                    values.put("FlavorTextId", 0);
+                    insert(values);
+                    lookup.setString(1, entry.getKey());
+                    lookup.setInt(2, grp);
+                    lookup.executeUpdate();
+                }
+            }
+            return missing.size();
         }
 
         void add(PaperCard pc) throws Exception {

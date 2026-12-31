@@ -27,6 +27,7 @@ public final class CardDb {
     private final Map<Integer, Integer> linkedFace = new HashMap<>();      // card grpId -> first linked face (adventure half...)
     private final Map<String, Integer> keywordAbility = new HashMap<>();   // "haste" -> 9 (static keyword abilities)
     private final Map<String, List<int[]>> tokensByName = new HashMap<>();   // name -> {grpId, power, toughness}
+    private final Map<String, Integer> generatedTokens = new HashMap<>();
 
     /** A collectible (primary, non-token) printing: what the Front Door's collection and formats are built from. */
     public record Printing(int grpId, String name, String expansion, String digitalSet, int artId) { }
@@ -110,6 +111,13 @@ public final class CardDb {
             for (Map.Entry<Integer, Integer> e : alternateTitles.entrySet()) {
                 Integer primary = primaryByTitle.get(e.getValue());
                 if (primary != null) primaryOfAlternate.put(e.getKey(), primary);
+            }
+            boolean hasGeneratedTokens;
+            try (ResultSet rs = st.executeQuery("select 1 from sqlite_master where type = 'table' and name = 'ForgeTokenFaces'")) {
+                hasGeneratedTokens = rs.next();
+            }
+            if (hasGeneratedTokens) try (ResultSet rs = st.executeQuery("select TokenKey, GrpId from ForgeTokenFaces")) {
+                while (rs.next()) generatedTokens.put(rs.getString(1), rs.getInt(2));
             }
             try (ResultSet rs = st.executeQuery(
                     "select a.Id, l.Loc from Abilities a join Localizations_enUS l on l.LocId = a.TextId "
@@ -215,7 +223,7 @@ public final class CardDb {
      * else any token printing with that name and P/T. Forge names tokens "X Token".
      */
     public int tokenGrpId(String forgeName, int sourceGrp, int power, int toughness) {
-        String name = forgeName.endsWith(" Token") ? forgeName.substring(0, forgeName.length() - 6) : forgeName;
+        String name = tokenName(forgeName);
         String linked = linkedTokens.get(sourceGrp);
         if (linked != null) {
             for (String part : linked.split(",")) {
@@ -232,6 +240,21 @@ public final class CardDb {
             if (t[1] == power && t[2] == toughness) { best = Math.max(best, t[0]); }
         }
         return best;
+    }
+
+    public static String tokenName(String forgeName) {
+        return forgeName.endsWith(" Token") ? forgeName.substring(0, forgeName.length() - 6) : forgeName;
+    }
+
+    public static String tokenKey(forge.card.CardRules rules) {
+        var face = rules.getMainPart();
+        return String.join("\u001f", face.getName(), face.getType().toString(), Byte.toString(face.getColor().getColor()),
+                java.util.Objects.toString(face.getPower(), ""), java.util.Objects.toString(face.getToughness(), ""),
+                java.util.Objects.toString(face.getOracleText(), ""));
+    }
+
+    public int generatedTokenGrpId(forge.card.CardRules rules) {
+        return generatedTokens.getOrDefault(tokenKey(rules), 0);
     }
 
     /** Best GrpId for a card name (0 if the client has no such card). */
