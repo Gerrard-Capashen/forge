@@ -1447,6 +1447,7 @@ public final class StateSync {
 
     /** The GRE SubType of a Forge subtype name, or null when the client has none. */
     public static SubType subTypeOf(String forgeName) {
+        if ("Power-Plant".equals(forgeName)) return SubType.SubType_Power_Plant;
         return forgeName == null ? null : enumOrNull(SubType.class, "SubType_" + forgeName.replace(" ", "").replace("'", "").replace("-", ""));
     }
 
