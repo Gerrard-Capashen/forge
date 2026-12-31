@@ -2202,10 +2202,9 @@ public final class ForgeBackend implements GameBackend {
             pb.addParameters(textParam("Text", heading));
         }
         for (int i = 0; i < options.size(); i++) sn.addIds(i + 1);
-        System.out.println("[mtga] asking a choice among " + options + " for " + source);
+        System.out.println("[mtga] asking a choice among " + options.size() + " options for " + source);
         sendRequest(req);
         ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_SelectNResp, ClientMessageType.ClientMessageType_CancelActionReq));
-        System.out.println("[mtga] client choice reply " + r.toString().replace("\n", " "));
         if (r.getType() != ClientMessageType.ClientMessageType_SelectNResp || r.getSelectNResp().getIdsCount() == 0) return -1;
         int pick = (int) r.getSelectNResp().getIds(0) - 1;
         return pick >= 0 && pick < options.size() ? pick : -1;
@@ -4883,10 +4882,10 @@ public final class ForgeBackend implements GameBackend {
                 if (dredgeAbility == 0) dredgeAbility = abilities.abilityByText(grp(src), "Dredge", src);
                 return askDredge(src, dredgeAbility);
             }
-            int reAbility = 0;
-            int prompt = promptFor(question);
-            if (prompt == 0 && question != null && !question.isBlank()) return askOptional(src, PROMPT_FORGE_TEXT, List.of(textParam("Text", question)), question, reAbility);
-            return askOptional(src, prompt, List.of(), question, reAbility);
+            // The effect description can quote an action being replaced, so substring matches can name the wrong action.
+            int prompt = db.promptId(question);
+            if (prompt == 0 && question != null && !question.isBlank()) return askOptional(src, PROMPT_FORGE_TEXT, List.of(textParam("Text", question)), question);
+            return askOptional(src, prompt, List.of(), question);
         }
 
         @Override
@@ -4909,6 +4908,14 @@ public final class ForgeBackend implements GameBackend {
 
         @Override
         public SpellAbility chooseSingleSpellForEffect(List<SpellAbility> spells, SpellAbility sa, String title, Map<String, Object> params) {
+            if (live() && sa != null && sa.getApi() == forge.game.ability.ApiType.GenericChoice) {
+                if (spells.size() < 2) return spells.isEmpty() ? null : spells.get(0);
+                Card source = sa.getHostCard();
+                List<String> labels = spells.stream().map(SpellAbility::getDescription).toList();
+                String heading = "Choose".equals(title) ? "Choose for " + source.getName() : title;
+                int pick = askTextChoice(source, labels, heading);
+                return pick < 0 ? null : spells.get(pick);
+            }
             if (live() && sa != null && sa.getApi() == forge.game.ability.ApiType.Venture && spells.size() > 1) {
                 SpellAbility room = askRoom(sa, spells);
                 if (room != null) return room;
