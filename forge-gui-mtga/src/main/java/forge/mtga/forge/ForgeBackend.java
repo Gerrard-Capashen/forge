@@ -2140,17 +2140,15 @@ public final class ForgeBackend implements GameBackend {
     }
 
     /**
-     * "Choose a creature type" (Cavern of Souls, Cover of Darkness, Metallic Mimic...): the client's type picker, a SelectNReq over
-     * the static SubTypes list answered with the SubType value. Returns the Forge type name; null if the client cancelled or sent
-     * something unknown (the AI's pick is used then).
+     * Use the native subtype picker when all choices are representable. The native text picker can also display Forge-only
+     * subtypes such as Tyranid without inventing an Arena enum value.
      */
     String askCreatureType(Card source, java.util.Collection<String> validTypes, boolean optional) {
         return askSubType(source, validTypes, optional, "creature");
     }
 
     /**
-     * "Choose a basic land type" (Multiversal Passage, Illusionary Terrain, Thran Portal...): the client's basic-land-subtype workflow, a
-     * SelectNReq over the SubTypes subset of the five basic land subtypes (the client matches exactly those five ids).
+     * Select a subtype with the client's static picker, or use the full Forge list as text if a subtype is unrepresentable.
      */
     String askSubType(Card source, java.util.Collection<String> validTypes, boolean optional, String what) {
         Map<Integer, String> byId = new LinkedHashMap<>();
@@ -2158,7 +2156,7 @@ public final class ForgeBackend implements GameBackend {
             com.wizards.mtga.gre.SubType st = StateSync.subTypeOf(t);
             if (st != null) byId.put(st.getNumber(), t);
         }
-        if (byId.size() < 2) return null;
+        if (byId.size() != validTypes.size()) return askNamedType(source, validTypes, optional, "Choose a " + what + " type");
         GREToClientMessage.Builder req = req(GREMessageType.GREMessageType_SelectNReq);
         com.wizards.mtga.gre.SelectNReq.Builder sn = req.getSelectNReqBuilder().setMinSel(optional ? 0 : 1).setMaxSel(1)
                 .setContext(com.wizards.mtga.gre.SelectionContext.SelectionContext_Resolution)
@@ -2182,6 +2180,12 @@ public final class ForgeBackend implements GameBackend {
         return null;
     }
 
+    private String askNamedType(Card source, java.util.Collection<String> validTypes, boolean optional, String heading) {
+        List<String> options = validTypes.stream().distinct().sorted().toList();
+        int pick = askTextChoice(source, options, heading, optional);
+        return pick < 0 ? null : options.get(pick);
+    }
+
     /**
      * A choice among a few words Forge names itself (Butcher of the Horde's "vigilance, lifelink, or haste"): a SelectNReq over a Dynamic
      * list of prompt-parameter indexes, each option a NonLocalizedString parameter. The client turns it into its choice buttons
@@ -2189,9 +2193,13 @@ public final class ForgeBackend implements GameBackend {
      * Returns the chosen index, or -1 if cancelled.
      */
     int askTextChoice(Card source, List<String> options, String heading) {
+        return askTextChoice(source, options, heading, false);
+    }
+
+    private int askTextChoice(Card source, List<String> options, String heading, boolean optional) {
         if (options.isEmpty()) return -1;
         GREToClientMessage.Builder req = req(GREMessageType.GREMessageType_SelectNReq);
-        com.wizards.mtga.gre.SelectNReq.Builder sn = req.getSelectNReqBuilder().setMinSel(1).setMaxSel(1)
+        com.wizards.mtga.gre.SelectNReq.Builder sn = req.getSelectNReqBuilder().setMinSel(optional ? 0 : 1).setMaxSel(1)
                 .setContext(com.wizards.mtga.gre.SelectionContext.SelectionContext_Resolution)
                 .setListType(com.wizards.mtga.gre.SelectionListType.SelectionListType_Dynamic)
                 .setIdType(com.wizards.mtga.gre.IdType.IdType_PromptParameterIndex);
@@ -4927,11 +4935,19 @@ public final class ForgeBackend implements GameBackend {
 
         @Override
         public String chooseSomeType(String kindOfType, SpellAbility sa, java.util.Collection<String> validTypes, boolean isOptional) {
-            // Land: "choose a land type" (Vision Charm's first choice, Convincing Mirage-style effects), any land subtype the client knows.
-            boolean basic = "Basic Land".equalsIgnoreCase(kindOfType), land = "Land".equalsIgnoreCase(kindOfType);
-            if (!live() || !(basic || land || "Creature".equalsIgnoreCase(kindOfType)) || validTypes.size() < 2) return super.chooseSomeType(kindOfType, sa, validTypes, isOptional);
-            String type = askSubType(sa == null ? null : sa.getHostCard(), validTypes, isOptional, basic ? "basic land" : land ? "land" : "creature");
-            return type == null ? super.chooseSomeType(kindOfType, sa, validTypes, isOptional) : type;
+            if (!live() || validTypes.size() < 2) return super.chooseSomeType(kindOfType, sa, validTypes, isOptional);
+            Card source = sa == null ? null : sa.getHostCard();
+            String kind = kindOfType.toLowerCase(java.util.Locale.ROOT);
+            String type;
+            switch (kind) {
+                case "creature", "creatureintargeteddeck" -> type = askCreatureType(source, validTypes, isOptional);
+                case "basic land", "land", "nonbasic land" -> type = askSubType(source, validTypes, isOptional, kind);
+                case "planeswalker" -> type = askNamedType(source, validTypes, isOptional, "Choose a planeswalker type");
+                case "card", "shared" -> type = askNamedType(source, validTypes, isOptional, "Choose a card type");
+                case "letter" -> type = askNamedType(source, validTypes, isOptional, "Choose a letter");
+                default -> { return super.chooseSomeType(kindOfType, sa, validTypes, isOptional); }
+            }
+            return type == null && !isOptional ? super.chooseSomeType(kindOfType, sa, validTypes, false) : type;
         }
 
         /** The server sideboards between games itself (the client's sideboarding screen, ForgeMatch): Forge's AI plan must not touch this deck. */
