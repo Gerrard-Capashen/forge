@@ -1880,15 +1880,21 @@ public final class ForgeBackend implements GameBackend {
 
     /** Numeric choice (X costs, "choose a number"). */
     int askNumber(Card source, int min, int max) {
+        int answer = askNumber(source, min, max, null);
+        return answer < 0 ? min : answer;
+    }
+
+    private int askNumber(Card source, int min, int max, String question) {
         GREToClientMessage.Builder req = req(GREMessageType.GREMessageType_NumericInputReq);
         req.getNumericInputReqBuilder().setMinValue(Math.max(0, min)).setMaxValue(Math.max(min, max)).setStepSize(1)
                 .setNumericInputType(com.wizards.mtga.gre.NumericInputType.NumericInputType_ChooseX);
         if (source != null) req.getNumericInputReqBuilder().setSourceId(iid(source));
-        req.getPromptBuilder().setPromptId(PROMPT_X);
+        if (question == null) req.getPromptBuilder().setPromptId(PROMPT_X);
+        else req.getPromptBuilder().setPromptId(PROMPT_FORGE_TEXT).addParameters(textParam("Text", question));
         System.out.println("[mtga] asking number " + min + ".." + max);
         sendRequest(req);
         ClientToGREMessage r = await(m -> is(m, ClientMessageType.ClientMessageType_NumericInputResp, ClientMessageType.ClientMessageType_CancelActionReq));
-        if (r.getType() != ClientMessageType.ClientMessageType_NumericInputResp) return min;
+        if (r.getType() != ClientMessageType.ClientMessageType_NumericInputResp) return -1;
         return Math.max(min, Math.min(max, r.getNumericInputResp().getNumericInputValue()));
     }
 
@@ -2598,6 +2604,15 @@ public final class ForgeBackend implements GameBackend {
             // "Equip—Pay {3} or discard a card" (AlternateCost$): offered when either cost can be paid; without the mana, the action
             // shows the other cost (the client treats a costed action with no auto-tap solution as unaffordable)
             SpellAbility shownCost = sa;
+            var counterCost = variableCounterCastCost(sa);
+            if (!canAfford && counterCost != null) {
+                int max = counterCost.getMaxAmountX(sa, me, false);
+                int min = minimumAffordableCounterPayment(sa, me, max);
+                if (min >= 0) {
+                    shownCost = withCounterPayment(sa, min);
+                    canAfford = true;
+                }
+            }
             if (!canAfford && sa.isActivatedAbility() && sa.hasParam("AlternateCost")) {
                 for (SpellAbility v : alternateCostVariants(sa, me)) { canAfford = true; shownCost = v; break; }
             }
@@ -4227,6 +4242,35 @@ public final class ForgeBackend implements GameBackend {
         }
     }
 
+    /** A spell can use its declared non-mana X to reduce what it costs, as in Frenzied Metabolism. */
+    private static forge.game.cost.CostRemoveAnyCounter variableCounterCastCost(SpellAbility sa) {
+        if (sa.isSpell() && !sa.costHasManaX() && sa.getPayCosts() != null && sa.getPayCosts().hasManaCost()) {
+            for (var part : sa.getPayCosts().getCostParts()) {
+                if (part instanceof forge.game.cost.CostRemoveAnyCounter counters && counters.counter != null
+                        && "X".equals(counters.getAmount())) return counters;
+            }
+        }
+        return null;
+    }
+
+    private static SpellAbility withCounterPayment(SpellAbility sa, int amount) {
+        SpellAbility preview = sa.copy();
+        preview.setXManaCostPaid(amount);
+        return preview;
+    }
+
+    private static int minimumAffordableCounterPayment(SpellAbility sa, Player player, int max) {
+        if (affordable(withCounterPayment(sa, 0), player)) return 0;
+        if (max <= 0 || !affordable(withCounterPayment(sa, max), player)) return -1;
+        int low = 1;
+        while (low < max) {
+            int mid = low + (max - low) / 2;
+            if (affordable(withCounterPayment(sa, mid), player)) max = mid;
+            else low = mid + 1;
+        }
+        return low;
+    }
+
     /** Phyrexian pips can be paid with 2 life each: is the rest of the cost payable once as many as the life total allows are taken out? */
     private static boolean affordableWithLife(SpellAbility sa, Player me) {
         if (sa.getPayCosts() == null) return false;
@@ -4335,6 +4379,40 @@ public final class ForgeBackend implements GameBackend {
 
         private List<Card> valid(Iterable<Card> from, String type) {
             return new ArrayList<>(forge.game.card.CardLists.getValidCards(new CardCollection(from), type.split(";"), player, source, ability));
+        }
+
+        @Override
+        public forge.game.cost.PaymentDecision visit(forge.game.cost.CostRemoveAnyCounter cost) {
+            if (variableCounterCastCost(ability) == null || cost.counter == null || !"X".equals(cost.getAmount())) {
+                return super.visit(cost);
+            }
+            int remaining = cost.getAbilityAmount(ability);
+            var payment = new forge.game.GameEntityCounterTable();
+            if (remaining == 0) return forge.game.cost.PaymentDecision.counters(payment);
+            var candidates = cost.payCostFromSource() ? new ArrayList<>(List.of(ability.getHostCard()))
+                    : valid(player.getCardsIn(ZoneType.Battlefield), cost.getType());
+            candidates.removeIf(card -> !card.canRemoveCounters(cost.counter) || card.getCounters(cost.counter) == 0);
+            int available = candidates.stream().mapToInt(card -> card.getCounters(cost.counter)).sum();
+            if (available < remaining) return null;
+            while (remaining > 0) {
+                Card card;
+                if (available == remaining || candidates.size() == 1) card = candidates.get(0);
+                else {
+                    CardCollection selected = askCostSelection(candidates, 1, PROMPT_CHOOSE_CARD, source);
+                    if (selected.size() != 1) return null;
+                    card = selected.getFirst();
+                }
+                int onCard = card.getCounters(cost.counter);
+                int min = Math.max(1, remaining - (available - onCard));
+                int max = Math.min(onCard, remaining);
+                int count = min == max ? min : askNumber(card, min, max, "Remove how many " + cost.counter.getName() + " counters?");
+                if (count < 0) return null;
+                payment.put(null, card, cost.counter, count);
+                remaining -= count;
+                available -= onCard;
+                candidates.remove(card);
+            }
+            return forge.game.cost.PaymentDecision.counters(payment);
         }
 
         @Override
@@ -4625,6 +4703,17 @@ public final class ForgeBackend implements GameBackend {
                     List<forge.game.spellability.OptionalCostValue> chosen = askOptionalCosts(sa, opts);
                     if (!chosen.isEmpty()) sa = forge.game.GameActionUtil.addOptionalCosts(sa, chosen);
                 }
+            }
+            var counterCost = live() ? variableCounterCastCost(sa) : null;
+            if (counterCost != null) {
+                int max = counterCost.getMaxAmountX(sa, player, false);
+                int min = minimumAffordableCounterPayment(sa, player, max);
+                if (min < 0) return false;
+                int count = max == 0 ? 0 : askNumber(sa.getHostCard(), min, max,
+                        "Remove how many " + counterCost.counter.getName() + " counters?");
+                if (count < 0) return false;
+                sa.setXManaCostPaid(count);
+                taps = null;  // Forge pays for the amount actually chosen, without spending the preview mana first.
             }
             // X comes before any mana is spent (Kozilek's Command asked for it after the {C}{C} was already tapped);
             // the limit is what the sources can still pay, so it must be worked out before the preview taps
