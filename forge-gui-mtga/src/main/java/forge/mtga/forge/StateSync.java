@@ -397,6 +397,10 @@ public final class StateSync {
         }
         if (c.isToken()) {
             return tokenGrp.computeIfAbsent(c.getId(), k -> {
+                if (c.getPaperCard() instanceof forge.item.PaperToken token) {
+                    int generated = db.generatedTokenGrpId(token.getRules());
+                    if (generated != 0) return generated;
+                }
                 SpellAbility src = c.getTokenSpawningAbility();
                 int srcGrp = src == null || src.getHostCard() == null ? 0 : grpIdOf(src.getHostCard());
                 int t = db.tokenGrpId(c.getName(), srcGrp, c.getNetPower(), c.getNetToughness());
