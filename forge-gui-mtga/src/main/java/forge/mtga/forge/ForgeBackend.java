@@ -38,8 +38,10 @@ import forge.mtga.net.MatchSession;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.function.Predicate;
 
@@ -2035,6 +2037,50 @@ public final class ForgeBackend implements GameBackend {
         if (r.getType() != ClientMessageType.ClientMessageType_SelectNResp) return null;
         for (int id : r.getSelectNResp().getIdsList()) if (byId.containsKey(id)) return byId.get(id);
         return null;
+    }
+
+    /** Proliferate chooses any subset of eligible players and permanents in one native selection. */
+    <T extends GameEntity> List<T> askProliferate(List<T> options, Card source) {
+        Map<Integer, T> byId = new LinkedHashMap<>();
+        batching = false;
+        sync.setDecisionPlayer(human);
+        sendDiff(false);
+        for (T option : options) {
+            if (!canProliferate(option)) continue;
+            int id = option instanceof Player p ? StateSync.seat(p, human) : iid((Card) option);
+            if (id != 0) byId.put(id, option);
+        }
+        if (byId.isEmpty()) {
+            decided();
+            return List.of();
+        }
+
+        var request = req(GREMessageType.GREMessageType_SelectNReq);
+        var selection = request.getSelectNReqBuilder().setMinSel(0).setMaxSel(byId.size())
+                .setContext(com.wizards.mtga.gre.SelectionContext.SelectionContext_Resolution)
+                .setListType(com.wizards.mtga.gre.SelectionListType.SelectionListType_Static)
+                .setIdType(com.wizards.mtga.gre.IdType.IdType_InstanceId).addAllIds(byId.keySet());
+        if (source != null) selection.setSourceId(iid(source));
+        for (var prompt : List.of(request.getPromptBuilder(), selection.getPromptBuilder())) {
+            prompt.setPromptId(PROMPT_FORGE_TEXT)
+                    .addParameters(textParam("Text", "Proliferate — click avatars or permanents to toggle, then submit."))
+                    .addParameters(textParam("ForgeChoice", "Proliferate"));
+        }
+        sendRequest(request);
+        var reply = await(m -> is(m, ClientMessageType.ClientMessageType_SelectNResp,
+                ClientMessageType.ClientMessageType_CancelActionReq));
+        Set<T> picked = new LinkedHashSet<>();
+        for (int id : reply.getSelectNResp().getIdsList()) {
+            T choice = byId.get(id);
+            if (choice != null && canProliferate(choice)) picked.add(choice);
+        }
+        return new ArrayList<>(picked);
+    }
+
+    private boolean canProliferate(GameEntity entity) {
+        if (entity.getCounters().isEmpty()) return false;
+        if (entity instanceof Player p) return p.isInGame();
+        return entity instanceof Card c && c.isInZone(ZoneType.Battlefield);
     }
 
     /**
@@ -5101,6 +5147,17 @@ public final class ForgeBackend implements GameBackend {
             int m = Math.min(max, sourceList.size());
             return askSelectCards(new ArrayList<>(sourceList), isOptional ? 0 : Math.min(min, m), m,
                     com.wizards.mtga.gre.SelectionContext.SelectionContext_Resolution, promptFor(title), null, sa == null ? null : sa.getHostCard());
+        }
+
+        @Override
+        public <T extends GameEntity> List<T> chooseEntitiesForEffect(forge.util.collect.FCollectionView<T> options,
+                int min, int max, forge.game.player.DelayedReveal delayedReveal, SpellAbility sa, String title,
+                Player relatedPlayer, Map<String, Object> params) {
+            if (live() && sa != null && sa.getApi() == forge.game.ability.ApiType.Proliferate) {
+                if (options.isEmpty()) return List.of();
+                return askProliferate(new ArrayList<>(options), sa.getHostCard());
+            }
+            return super.chooseEntitiesForEffect(options, min, max, delayedReveal, sa, title, relatedPlayer, params);
         }
 
         @Override
