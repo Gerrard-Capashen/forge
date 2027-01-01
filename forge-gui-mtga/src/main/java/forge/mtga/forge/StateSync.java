@@ -74,6 +74,7 @@ public final class StateSync {
     private final Game game;
     private final Player human, ai;
     private final CardDb db;
+    private final AbilityMap abilities;
     private final Map<String, Integer> grpByName;
     private final String matchId;
     private ToIntFunction<SpellAbility> abilityGrp = sa -> 0;
@@ -190,6 +191,7 @@ public final class StateSync {
         this.human = human;
         this.ai = ai;
         this.db = db;
+        this.abilities = new AbilityMap(db);
         this.grpByName = grpByName;
         this.matchId = matchId;
     }
@@ -1127,10 +1129,11 @@ public final class StateSync {
                 }
             }
         }
-        if (t == ZoneType.Battlefield && c.isPlaneswalker()) {      // loyalty abilities granted by another card (Ichormoon Gauntlet): printed on the granter as separate ids
+        if (t == ZoneType.Battlefield && (c.isPlaneswalker() || !c.getChangedCardTraits().isEmpty())) {
+            // Publish gained activations through the same ability list the client uses for printed abilities.
             for (SpellAbility sa : c.getSpellAbilities()) {
-                if (!sa.isPwAbility()) continue;
-                int id = new AbilityMap(db).grantedLoyaltyAbility(sa);
+                int id = abilities.copiedActivationId(sa);
+                if (id == 0 && c.isPlaneswalker() && sa.isPwAbility()) id = abilities.grantedLoyaltyAbility(sa);
                 if (id != 0 && printed.add(id)) {
                     o.addUniqueAbilities(com.wizards.mtga.gre.UniqueAbilityInfo.newBuilder().setId(uniqueAbilityId(iid, id)).setGrpId(id));
                 }

@@ -20,6 +20,8 @@ final class AbilityMap {
     /** Client ability id for sa on a card with the given grpId; 0 if nothing plausible. */
     int abilityId(SpellAbility sa, int cardGrp) {
         if (sa == null) return 0;
+        SpellAbility original = publicCopiedActivation(sa);
+        if (original != null) return printedActivationId(original);
         // an ability granted by another card (Black Mage's Rod: "equipped creature has 'Whenever you cast...'" on its Hero
         // token; Tabernacle of Pendrell Vale's upkeep trigger on every creature) is printed on the granting card, not on its holder
         Card host = sa.getHostCard(), from = sa.getOriginalHost();
@@ -37,6 +39,31 @@ final class AbilityMap {
             if (basic != 0) return basic;
         }
         return id;
+    }
+
+    /** An activated ability copied from a public card, such as an artifact in Trazyn's graveyard. */
+    int copiedActivationId(SpellAbility sa) {
+        SpellAbility original = publicCopiedActivation(sa);
+        return original == null ? 0 : printedActivationId(original);
+    }
+
+    private static SpellAbility publicCopiedActivation(SpellAbility sa) {
+        if (!sa.isActivatedAbility()) return null;
+        SpellAbility original = sa.getOriginalAbility();
+        if (original == null) return null;
+        Card source = original.getHostCard();
+        if (source == null || source.equals(sa.getHostCard()) || source.isFaceDown()
+                || source.getZone() == null || source.getZone().getZoneType().isHidden()) return null;
+        return original;
+    }
+
+    private int printedActivationId(SpellAbility original) {
+        int grp = db.grpId(original.getHostCard().getName());
+        int id = match(original, grp, false);
+        for (CardDb.Ability a : db.abilities(grp)) {
+            if (a.id() == id && a.category() == 1) return id;
+        }
+        return 0; // An unmatched activation must not display the source's static rule as its button.
     }
 
     /** A loyalty ability another card grants to planeswalkers (Ichormoon Gauntlet): its own DB ability, found by loyalty cost and text; 0 if sa is the card's own. */
