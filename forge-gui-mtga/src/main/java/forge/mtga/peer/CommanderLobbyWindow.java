@@ -257,7 +257,7 @@ public final class CommanderLobbyWindow {
             }
             if (guests.isEmpty()) throw new IllegalArgumentException("Configure at least one human guest or use This computer for solo play.");
             invited = Map.copyOf(guests);
-            roomCode = CommanderRelay.roomCode();
+            roomCode = CommanderRelay.roomCode(1 + invited.size());
             enterGathering(coordinator, CommanderRelay.invitation(roomCode, fingerprint, ""), true);
         } catch (IllegalArgumentException failure) { error(failure.getMessage()); }
     }
@@ -269,7 +269,7 @@ public final class CommanderLobbyWindow {
         var expected = invited;
         gathering = CommanderRelay.queue(coordinator, invitation, hosting, count -> SwingUtilities.invokeLater(() -> {
             if (gathering == null || gatheringSince != started) return;
-            gatheringStatus = "Gathering players (" + count + "). Normal wait is 90–150 seconds. "
+            gatheringStatus = "Gathering players (" + count + "). Older coordinators use timed gathering. "
                     + (hosting ? "Share invitations now." : "You can prepare your deck while waiting.");
             render(view);
         }));

@@ -313,7 +313,7 @@ public final class CommanderLobbyFixture {
             if (!URI.create(coordinator).getHost().equals("127.0.0.1"))
                 throw new IllegalArgumentException("Run this fixture against a disposable loopback Worker.");
             var invited = new LinkedHashMap<Integer, String>();
-            String code = CommanderRelay.roomCode();
+            String code = CommanderRelay.roomCode((int) layout.chars().filter(slot -> slot == 'H').count());
             for (int i = 1; i < layout.length(); i++) {
                 if (layout.charAt(i) == '-') continue;
                 int slot = i + 1;

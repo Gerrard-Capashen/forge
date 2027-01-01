@@ -234,7 +234,7 @@ public final class CommanderMenu implements AutoCloseable {
         }
         if (guests.isEmpty()) throw new IllegalArgumentException("Configure at least one human guest. Use Play against AI for solo.");
         invited = Map.copyOf(guests);
-        code = CommanderRelay.roomCode();
+        code = CommanderRelay.roomCode(1 + invited.size());
         begin(CommanderRelay.coordinator(), CommanderRelay.invitation(code, fingerprint, ""), true);
         return view();
     }
@@ -484,7 +484,7 @@ public final class CommanderMenu implements AutoCloseable {
         int seat = host != null ? 1 : guest != null ? guest.slot : 0;
         boolean ready = lobby != null && seat > 0 && lobby.rows().get(seat - 1).ready();
         String message = gathering == null ? status : waiting == 0 ? "Connecting to the private queue…"
-                : "Gathering " + waiting + " player(s). Normal wait is 90–150 seconds. Prepare decks while you wait.";
+                : "Gathering " + waiting + " player(s). Prepare decks while you wait. Older coordinators use timed gathering.";
         return new View(mode, seat, message, lobby == null ? null : lobby.blocker(),
                 gathering != null, relay != null, lobby != null && lobby.launch() != null, ready,
                 prepared == null ? null : prepared.description(), online(), interruption,

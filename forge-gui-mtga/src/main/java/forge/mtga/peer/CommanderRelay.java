@@ -50,7 +50,7 @@ final class CommanderRelay implements AutoCloseable {
                 throw new IllegalArgumentException("Paste the complete Internet Commander invitation.");
             }
             String[] fields = text.split("\\.", -1);
-            if (fields.length != 4 || !fields[1].matches("[A-Za-z0-9_-]{22}") || !fields[2].matches("[0-9a-f]{64}"))
+            if (fields.length != 4 || !fields[1].matches("(?:[2-4]-)?[A-Za-z0-9_-]{22}") || !fields[2].matches("[0-9a-f]{64}"))
                 throw new IllegalArgumentException("Invalid Internet Commander invitation.");
             if (!fields[2].equals(build(fingerprint))) throw new IllegalArgumentException(
                     "The host and guest need the same Commander protocol build, Arena build and generated card database.");
@@ -83,6 +83,11 @@ final class CommanderRelay implements AutoCloseable {
         byte[] secret = new byte[16];
         RANDOM.nextBytes(secret);
         return Base64.getUrlEncoder().withoutPadding().encodeToString(secret);
+    }
+
+    static String roomCode(int humans) {
+        if (humans < 2 || humans > 4) throw new IllegalArgumentException("An Internet lobby needs two to four humans.");
+        return humans + "-" + roomCode();
     }
 
     static Invite invitation(String code, String fingerprint, String direct) {
