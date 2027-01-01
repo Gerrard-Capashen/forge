@@ -247,9 +247,10 @@ public final class GameActionUtil {
                 }
 
                 // some needs to check after ability was put on the stack
-                if (game.getAction().hasStaticAbilityAffectingZone(ZoneType.Stack, StaticAbilityLayer.ABILITIES)) {
+                Zone oldZone = source.getLastKnownZone();
+                if (game.getAction().hasStaticAbilityAffectingZone(ZoneType.Stack, StaticAbilityLayer.ABILITIES,
+                        oldZone == null ? null : oldZone.getZoneType())) {
                     Map<StaticAbility, CardPlayOption> oldMayPlay = source.getMayPlay();
-                    Zone oldZone = source.getLastKnownZone();
                     Card stackCopy = source;
                     if (!source.isLKI()) {
                         stackCopy = CardCopyService.getLKICopy(source);

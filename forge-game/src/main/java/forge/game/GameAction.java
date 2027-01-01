@@ -1075,6 +1075,12 @@ public class GameAction {
 
     // This doesn't check layers or if the ability gets removed by other effects
     public boolean hasStaticAbilityAffectingZone(ZoneType zone, StaticAbilityLayer layer) {
+        return hasStaticAbilityAffectingZone(zone, layer, null);
+    }
+
+    boolean hasStaticAbilityAffectingZone(ZoneType zone, StaticAbilityLayer layer, ZoneType castFrom) {
+        // Only use known cast origins, which cannot change during continuous-effect evaluation.
+        CardCollectionView stackCards = zone == ZoneType.Stack && castFrom != null ? game.getCardsIn(ZoneType.Stack) : null;
         for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.Continuous)) {
@@ -1083,12 +1089,47 @@ public class GameAction {
                 if (layer != null && !stAb.getLayers().contains(layer)) {
                     continue;
                 }
-                if (ZoneType.listValueOf(stAb.getParamOrDefault("AffectedZone", ZoneType.Battlefield.toString())).contains(zone)) {
-                    return true;
-                }
+                List<ZoneType> affectedZones = ZoneType.listValueOf(stAb.getParamOrDefault("AffectedZone", ZoneType.Battlefield.toString()));
+                if (!affectedZones.contains(zone)) continue;
+                if (stackCards != null && affectedZones.size() == 1 && excludesStackSpells(stAb, castFrom, stackCards)) continue;
+                return true;
             }
         }
         return false;
+    }
+
+    private static boolean excludesStackSpells(StaticAbility ability, ZoneType castFrom, CardCollectionView stackCards) {
+        if (ability.getLayers().size() != 1 || ability.isCharacteristicDefining() || ability.hasParam("AffectedDefined")) {
+            return false;
+        }
+        String affected = ability.getParam("Affected");
+        return excludesCastOrigin(affected, castFrom) && stackCards.stream().allMatch(card -> card.getCastFrom() != null
+                && excludesCastOrigin(affected, card.getCastFrom().getZoneType()));
+    }
+
+    static boolean excludesCastOrigin(String affected, ZoneType castFrom) {
+        if (affected == null || castFrom == null) return false;
+        // The comma-separated alternatives are ORed, so every branch must rule out this origin.
+        for (String clause : affected.split(",", -1)) {
+            if (!clause.startsWith("Card.")) return false;
+            boolean excluded = false;
+            for (String property : clause.substring("Card.".length()).split("\\+")) {
+                ZoneType required = switch (property) {
+                    case "wasCastFromHand" -> ZoneType.Hand;
+                    case "wasCastFromExile" -> ZoneType.Exile;
+                    case "wasCastFromGraveyard" -> ZoneType.Graveyard;
+                    case "wasCastFromLibrary" -> ZoneType.Library;
+                    case "wasCastFromCommand" -> ZoneType.Command;
+                    default -> null;
+                };
+                if (required != null && required != castFrom) {
+                    excluded = true;
+                    break;
+                }
+            }
+            if (!excluded) return false;
+        }
+        return true;
     }
 
     public final void checkStaticAbilities() {
