@@ -19,6 +19,8 @@ import forge.game.phase.PhaseType;
 import forge.game.player.Player;
 import forge.game.player.PlayerView;
 import forge.game.player.RegisteredPlayer;
+import forge.game.spellability.SpellAbility;
+import forge.game.spellability.SpellAbilityStackInstance;
 import forge.gui.GuiBase;
 import forge.model.FModel;
 import forge.player.GamePlayerUtil;
@@ -74,6 +76,8 @@ public final class AiPacingFixture {
         check(pacer.classify(game, resolved, item -> false) == null, "Wait for stack removal");
         check(pacer.classify(game, removed, item -> true) == RESOLUTION && pacer.classify(game, removed, item -> true) == null,
                 "One resolution delay per stack entry");
+        game.getStack().clear();
+        repeatedTriggers(game, ai);
 
         var attacker = card(human, "Grizzly Bears");
         var blocker = card(ai, "Savannah Lions");
@@ -95,6 +99,42 @@ public final class AiPacingFixture {
         ai.concede();
         check(pacer.classify(game, new GameEventLandPlayed(PlayerView.get(ai), land.getView()), item -> true) == null,
                 "Eliminated AI cannot schedule pacing");
+    }
+
+    private static void repeatedTriggers(Game game, Player ai) {
+        var pacer = new AiActionPacer(AiPacing.Relaxed);
+        var defenses = card(ai, "Flourishing Defenses");
+        int[] stackTimes = {2500, 1875, 1406, 1055, 791, 0, 0};
+        int[] resolutionTimes = {1250, 938, 703, 527, 396, 0, 0};
+        for (int expected : stackTimes) {
+            var response = addDefensesTrigger(game, defenses, ai);
+            check(pacer.classify(game, new GameEventSpellAbilityCast(response.getSpellAbility(), response, 0), item -> true)
+                    == STACK && pacer.delayMillis(STACK) == expected, "Duplicate trigger stack delay: " + expected);
+        }
+        for (int expected : resolutionTimes) {
+            var item = game.getStack().peek();
+            var ability = item.getSpellAbility();
+            check(pacer.classify(game, new GameEventSpellResolved(ability, false), visible -> true) == null, "Pace after removal");
+            game.getStack().remove(item);
+            check(pacer.classify(game, new GameEventSpellRemovedFromStack(ability.getView()), visible -> true)
+                    == RESOLUTION && pacer.delayMillis(RESOLUTION) == expected, "Duplicate trigger resolution delay: " + expected);
+        }
+        var secondBatch = addDefensesTrigger(game, defenses, ai);
+        check(pacer.classify(game, new GameEventSpellAbilityCast(secondBatch.getSpellAbility(), secondBatch, 0), item -> true)
+                == STACK && pacer.delayMillis(STACK) == stackTimes[0], "Same trigger starts at full delay after the stack clears");
+        var anotherDefenses = addDefensesTrigger(game, card(ai, "Flourishing Defenses"), ai);
+        check(pacer.classify(game, new GameEventSpellAbilityCast(anotherDefenses.getSpellAbility(), anotherDefenses, 0), item -> true)
+                == STACK && pacer.delayMillis(STACK) == stackTimes[0], "A different source starts a new run");
+        game.getStack().clear();
+        System.out.println("AI repeated triggers: stack " + java.util.Arrays.toString(stackTimes)
+                + " ms, resolution " + java.util.Arrays.toString(resolutionTimes) + " ms");
+    }
+
+    private static SpellAbilityStackInstance addDefensesTrigger(Game game, Card source, Player ai) {
+        var ability = new SpellAbility.EmptySa(forge.game.ability.ApiType.Token, source, ai);
+        ability.setTrigger(source.getTriggers().get(0));
+        game.getStack().add(ability);
+        return game.getStack().peek();
     }
 
     private static void timings() throws Exception {

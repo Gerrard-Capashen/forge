@@ -2,7 +2,7 @@ package forge.mtga.forge;
 
 /** Host-selected presentation time for a private Commander game. */
 public enum AiPacing {
-    Instant(0), Fast(500), Normal(1500), Relaxed(3000);
+    Instant(0), Fast(500), Normal(1500), Relaxed(2500);
 
     private final int milliseconds;
 
