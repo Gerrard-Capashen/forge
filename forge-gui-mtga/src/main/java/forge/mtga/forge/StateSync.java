@@ -28,6 +28,8 @@ import com.wizards.mtga.gre.UInt32Value;
 import com.wizards.mtga.gre.Visibility;
 import com.wizards.mtga.gre.ZoneInfo;
 import forge.game.Game;
+import forge.game.GameType;
+import forge.game.ability.ApiType;
 import forge.game.card.Card;
 import forge.game.card.CardCollectionView;
 import forge.game.card.CardView;
@@ -35,6 +37,7 @@ import forge.card.CardStateName;
 import forge.game.event.GameEvent;
 import forge.game.event.GameEventCardDamaged;
 import forge.game.event.GameEventCardSacrificed;
+import forge.game.event.GameEventCardTapped;
 import forge.game.event.GameEventPlayerDamaged;
 import forge.game.event.GameEventSpellRemovedFromStack;
 import forge.game.event.GameEventSpellResolved;
@@ -2044,6 +2047,17 @@ public final class StateSync {
         if (ev instanceof forge.game.event.GameEventTurnPhase || ev instanceof forge.game.event.GameEventTurnBegan
                 || ev instanceof forge.game.event.GameEventGameFinished || ev instanceof forge.game.event.GameEventGameOutcome) return false;
         if (inCombatDamage()) { heldCombat = true; return true; }
+        if (ev instanceof GameEventCardTapped change && seatOrder.size() > 2
+                && game.getRules().hasAppliedVariant(GameType.Commander)) {
+            // A phase change, non-tap event or decision publishes the accumulated per-card changes.
+            if (!change.tapped() && game.getPhaseHandler().getPhase() == PhaseType.UNTAP) return true;
+            if (game.getStack().isResolving()) {
+                for (SpellAbility ability = game.getStack().getResolvingAbility(); ability != null; ability = ability.getSubAbility()) {
+                    ApiType api = ability.getApi();
+                    if (api == ApiType.TapAll || api == ApiType.UntapAll || api == ApiType.TapOrUntapAll) return true;
+                }
+            }
+        }
         if (ev instanceof forge.game.event.GameEventZone z && game.getStack().isResolving()) {
             // the per-card zone notification that follows each move: it would flush the held diff after every card of a mill / exile
             ZoneType zt = z.zoneType();
