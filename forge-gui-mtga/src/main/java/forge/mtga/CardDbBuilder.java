@@ -57,7 +57,7 @@ import java.util.zip.GZIPInputStream;
  * <li>Copies the source DB and adds one Cards row per Forge card face (legal in the chosen formats, in format order),
  *     cloned from a template row. Multi-face cards are linked the client's way (LinkedFaceType = type of the linked face):
  *     DFC/MDFC/flip front + back, adventure/omen/prepare parent + child spell, split/Room card + two halves (the card row
- *     unites both halves). Per face: type line, cost, colors, P/T (planeswalkers: loyalty in Toughness), rarity,
+ *     unites both halves). Per face: type line, cost, colors, printed creature and Vehicle P/T (planeswalkers: loyalty in Toughness), rarity,
  *     Forge set, oracle text as Abilities rows (existing client abilities reused when the text matches, so keywords keep
  *     their icons), titles/texts in every Localizations_* table. Ids from reserved ranges (see constants).</li>
  * <li>The DB is renamed Raw_CardDatabase_&lt;md5&gt;.mtga and listed (Length, sha256) in a copy of the source manifest,
@@ -618,7 +618,10 @@ public final class CardDbBuilder {
             v.put("Watermark", "");
             v.put("TextChangeData", "");
             String power = "", toughness = "";
-            if (type.isCreature()) { power = nz(face.getPower()); toughness = nz(face.getToughness()); }
+            if (type.isCreature() || type.isVehicle()) {
+                power = nz(face.getPower());
+                toughness = nz(face.getToughness());
+            }
             else if (type.isPlaneswalker()) toughness = nz(face.getInitialLoyalty());
             else if (type.isBattle()) toughness = nz(face.getDefense());
             v.put("Power", power);
