@@ -28,6 +28,7 @@ public final class CardDb {
     private final Map<String, Integer> keywordAbility = new HashMap<>();   // "haste" -> 9 (static keyword abilities)
     private final Map<String, List<int[]>> tokensByName = new HashMap<>();   // name -> {grpId, power, toughness}
     private final Map<String, Integer> generatedTokens = new HashMap<>();
+    private final Map<Integer, String> generatedTokenArtKeys = new HashMap<>();
 
     /** A collectible (primary, non-token) printing: what the Front Door's collection and formats are built from. */
     public record Printing(int grpId, String name, String expansion, String digitalSet, int artId) { }
@@ -116,8 +117,12 @@ public final class CardDb {
             try (ResultSet rs = st.executeQuery("select 1 from sqlite_master where type = 'table' and name = 'ForgeTokenFaces'")) {
                 hasGeneratedTokens = rs.next();
             }
-            if (hasGeneratedTokens) try (ResultSet rs = st.executeQuery("select TokenKey, GrpId from ForgeTokenFaces")) {
-                while (rs.next()) generatedTokens.put(rs.getString(1), rs.getInt(2));
+            if (hasGeneratedTokens) try (ResultSet rs = st.executeQuery(
+                    "select f.TokenKey, f.GrpId, c.ArtId from ForgeTokenFaces f join Cards c on c.GrpId = f.GrpId where c.IsToken = 1")) {
+                while (rs.next()) {
+                    generatedTokens.put(rs.getString(1), rs.getInt(2));
+                    generatedTokenArtKeys.put(rs.getInt(3), rs.getString(1));
+                }
             }
             try (ResultSet rs = st.executeQuery(
                     "select a.Id, l.Loc from Abilities a join Localizations_enUS l on l.LocId = a.TextId "
@@ -172,6 +177,9 @@ public final class CardDb {
         }
         return out;
     }
+
+    /** Art IDs of generated token faces only, keyed to the Forge rules that define those faces. */
+    public Map<Integer, String> generatedTokenArtKeys() { return Map.copyOf(generatedTokenArtKeys); }
 
     /** Art id of every non-primary row (game pieces CardDbBuilder added) at or above {@code minArtId} whose title is one of {@code titles}. */
     public Map<Integer, String> pieceArtIds(int minArtId, java.util.Collection<String> titles) throws Exception {

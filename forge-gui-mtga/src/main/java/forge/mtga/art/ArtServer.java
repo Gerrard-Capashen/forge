@@ -26,6 +26,7 @@ public final class ArtServer {
 
     private final int port;
     private final Map<Integer, CardDb.ArtRef> refs;
+    private final Map<Integer, TokenArt> tokenArt;
     private final ArtFetcher fetcher = new ArtFetcher();
     private final MtgPicsArt mtgpics = new MtgPicsArt();
     private final java.util.Map<String, com.sun.net.httpserver.HttpHandler> extra = new java.util.LinkedHashMap<>();
@@ -49,6 +50,7 @@ public final class ArtServer {
     public ArtServer(CardDb db, int port) throws Exception {
         this.port = port;
         this.refs = db.generatedArt(MIN_ART_ID);
+        this.tokenArt = TokenArt.resolve(db.generatedTokenArtKeys());
         this.pieceArt = db.pieceArtIds(MIN_ART_ID, INITIATIVE_PIECES);
         java.util.List<String> withArt = new java.util.ArrayList<>(forge.mtga.Archenemy.schemeNames());
         withArt.add(forge.mtga.Archenemy.MOMIR_AVATAR);
@@ -73,12 +75,16 @@ public final class ArtServer {
         try (ex) {
             File file = null;
             String id = ex.getRequestURI().getPath().substring("/art/".length());
-            CardDb.ArtRef ref = id.matches("\\d{1,9}") ? refs.get(Integer.parseInt(id)) : null;
+            int artId = id.matches("\\d{1,9}") ? Integer.parseInt(id) : 0;
+            CardDb.ArtRef ref = refs.get(artId);
+            TokenArt token = tokenArt.get(artId);
             PaperCard pc = ref == null ? null : printing(ref);
-            String scheme = ref == null && id.matches("\\d{1,9}") ? schemeArt.get(Integer.parseInt(id)) : null;
+            String scheme = ref == null ? schemeArt.get(artId) : null;
             String donor = scheme == null ? null : forge.mtga.Archenemy.artDonor(scheme);
             if (donor != null) pc = StaticData.instance().getCommonCards().getUniqueByName(donor);
-            if (ref == null && id.matches("\\d{1,9}") && pieceArt.containsKey(Integer.parseInt(id))) {
+            if (token != null) {
+                file = fetcher.direct(token.url(), token.cacheFile());
+            } else if (ref == null && pieceArt.containsKey(artId)) {
                 file = fetcher.direct(INITIATIVE_ART, new File(forge.localinstance.properties.ForgeConstants.CACHE_CARD_PICS_DIR, "MTGA/initiative.artcrop.jpg"));
             } else if (pc != null) {
                 try {
