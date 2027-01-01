@@ -1,6 +1,7 @@
 package forge.mtga.fd;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import forge.StaticData;
 import forge.model.FModel;
@@ -38,6 +39,14 @@ public final class QueueCheck {
         PlayQueues q = new PlayQueues();
 
         JsonArray cfg = q.queueConfig(), events = q.eventInfos();
+        var allModes = java.util.EnumSet.allOf(PlayQueues.Mode.class);
+        var edhEntries = q.queueConfig(allModes, true).asList().stream().map(JsonElement::getAsJsonObject)
+                .filter(entry -> "Brawl".equals(entry.get("QueueType").getAsString()))
+                .map(entry -> entry.get("EventNameBO1").getAsString()).toList();
+        check(edhEntries.equals(java.util.List.of("BotPlay_Brawl", "BotPlay_Commander", "CasualPlay_Brawl",
+                "CasualPlay_Commander", PlayQueues.CUSTOM_COMMANDER)), "custom Commander follows the four ordinary EDH entries");
+        check(!PlayQueues.isQueueEvent(PlayQueues.CUSTOM_COMMANDER) && q.eventInfos(allModes, true).size() == events.size() + 1,
+                "custom Commander has picker metadata without ordinary matchmaking registration");
         int queues = 0, bo3s = PlayQueues.FORMATS.size() * 2;       // Bot Play and Ranked offer a best-of-three event for every format but Brawl and Commander
         for (PlayQueues.Mode m : PlayQueues.Mode.values()) queues += PlayQueues.formats(m).size();
         // Bot Play and Ranked also have a best-of-three event per format
@@ -211,26 +220,23 @@ public final class QueueCheck {
             check(ok >= (f.equals("Premodern") ? 6 : 8), "bot pool " + f + " has " + ok + " playable decks");   // Premodern: the six starter decks, no MTGGoldfish pool
         }
 
-        // seeding on a copy of the real data dir (old "Forge: ..." starter decks, the player's own decks)
-        File real = new File("../../data"), tmp = java.nio.file.Files.createTempDirectory("queuecheck").toFile();
-        if (new File(real, "decks").isDirectory()) {
-            for (File f : new File(real, "decks").listFiles()) {
-                java.nio.file.Files.createDirectories(new File(tmp, "decks").toPath());
-                java.nio.file.Files.copy(f.toPath(), new File(tmp, "decks/" + f.getName()).toPath());
-            }
-            java.nio.file.Files.writeString(new File(tmp, ".seeded").toPath(), "old");
-            FrontDoor fd = new FrontDoor(db, tmp, null);
-            java.util.List<String> names = new java.util.ArrayList<>();
-            for (JsonObject d : fd.decks().all()) names.add(d.getAsJsonObject("Summary").get("Name").getAsString());
-            System.out.println("  decks after seeding: " + names);
-            check(names.stream().noneMatch(n -> n.startsWith("Forge: ")), "old untouched starter decks removed");
-            check(names.contains("Izzet Prowess") && names.contains("Dimir Midrange"), "the player's own decks are kept");
-            long seeded = forge.mtga.DefaultDecks.all().stream().filter(d -> names.contains(d.name() + " (" + d.format() + ")")).count();
-            check(seeded >= forge.mtga.DefaultDecks.all().size() - 2, "built-in decks seeded: " + seeded + " of " + forge.mtga.DefaultDecks.all().size());
-            for (String f : PlayQueues.FORMATS) {
-                forge.mtga.AiDecks.Choice c = forge.mtga.AiDecks.fromDefaults(f, d -> formats.problem(d.format(), d.main(), 0) == null && d.main().keySet().stream().allMatch(n -> db.grpId(n) != 0));
-                check(c != null && formats.problem(f, c.cards(), 0) == null, "bot deck for " + f + ": " + (c == null ? null : c.name()));
-            }
+        File tmp = java.nio.file.Files.createTempDirectory("queuecheck").toFile();
+        DeckStore fixtureDecks = new DeckStore(new File(tmp, "decks"));
+        putFixtureDeck(fixtureDecks, "Forge: Untouched test starter", "2020-01-01T00:00:00Z");
+        putFixtureDeck(fixtureDecks, "Forge: Edited test starter", "2020-01-03T00:00:00Z");
+        putFixtureDeck(fixtureDecks, "Test player's deck", "2020-01-01T00:00:00Z");
+        var marker = java.nio.file.Files.writeString(new File(tmp, ".seeded").toPath(), "old");
+        java.nio.file.Files.setLastModifiedTime(marker, java.nio.file.attribute.FileTime.from(
+                java.time.Instant.parse("2020-01-02T00:00:00Z")));
+        FrontDoor fd = new FrontDoor(db, tmp, null);
+        var names = fd.decks().all().stream().map(d -> d.getAsJsonObject("Summary").get("Name").getAsString()).toList();
+        check(!names.contains("Forge: Untouched test starter"), "old untouched starter deck removed");
+        check(names.contains("Forge: Edited test starter") && names.contains("Test player's deck"), "player-edited decks are kept");
+        long seeded = forge.mtga.DefaultDecks.all().stream().filter(d -> names.contains(d.name() + " (" + d.format() + ")")).count();
+        check(seeded >= forge.mtga.DefaultDecks.all().size() - 2, "built-in decks seeded: " + seeded + " of " + forge.mtga.DefaultDecks.all().size());
+        for (String f : PlayQueues.FORMATS) {
+            forge.mtga.AiDecks.Choice c = forge.mtga.AiDecks.fromDefaults(f, d -> formats.problem(d.format(), d.main(), 0) == null && d.main().keySet().stream().allMatch(n -> db.grpId(n) != 0));
+            check(c != null && formats.problem(f, c.cards(), 0) == null, "bot deck for " + f + ": " + (c == null ? null : c.name()));
         }
 
         // a brand-new profile gets every built-in deck; the ledger keeps a deleted one deleted
@@ -265,5 +271,19 @@ public final class QueueCheck {
 
         System.out.println(failed == 0 ? "QUEUE CHECK OK" : "QUEUE CHECK FAILED " + failed);
         System.exit(failed == 0 ? 0 : 1);
+    }
+
+    private static void putFixtureDeck(DeckStore store, String name, String updated) throws java.io.IOException {
+        String id = java.util.UUID.randomUUID().toString();
+        JsonObject summary = new JsonObject();
+        summary.addProperty("DeckId", id);
+        summary.addProperty("Name", name);
+        JsonObject date = new JsonObject();
+        date.addProperty("name", "LastUpdated");
+        date.addProperty("value", updated);
+        JsonArray attributes = new JsonArray();
+        attributes.add(date);
+        summary.add("Attributes", attributes);
+        store.put(id, summary, new JsonObject());
     }
 }

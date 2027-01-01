@@ -2,12 +2,16 @@ package forge.mtga.forge;
 
 import forge.game.Game;
 import forge.game.GameRules;
+import forge.game.GameStage;
 import forge.game.GameType;
 import forge.game.Match;
 import forge.game.player.Player;
 import forge.game.player.RegisteredPlayer;
 import forge.deck.CardPool;
 import forge.player.GamePlayerUtil;
+import forge.game.event.GameEvent;
+import com.google.common.eventbus.AllowConcurrentEvents;
+import com.google.common.eventbus.Subscribe;
 
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -55,7 +59,7 @@ public final class ForgeMatch {
 
     private boolean commanderGame;
 
-    /** Commander (EDH) rather than Brawl for decks with a commander: 40 life, 21 commander damage, no free mulligan. */
+    /** Commander (EDH) rather than Brawl for decks with a commander: 40 life and 21 commander damage. */
     public void setCommanderGame(boolean on) { commanderGame = on; }
 
     /** The Momir Basic avatar card (a Forge variant card), null if Forge lacks it. */
@@ -71,44 +75,133 @@ public final class ForgeMatch {
 
     private final CardDb db;
     private final String matchId;
-    private final Seat[] seats = new Seat[2];
-    private final ForgeBackend[] humans = new ForgeBackend[2];     // null = Forge AI
-    private String aiName = "Forge AI";
-    private int ready;
+    private final Seat[] seats;
+    private final ForgeBackend[] humans;     // null = Forge AI
+    private final String[] aiNames;
+    private final AiPacing aiPacing;
+    private final AiActionPacer pacer;
     private Thread thread;
     private volatile Game game;
+    private boolean hostingStopped;
 
     public ForgeMatch(CardDb db, String matchId) {
+        this(db, matchId, 2, null);
+    }
+
+    private ForgeMatch(CardDb db, String matchId, int count, AiPacing aiPacing) {
+        seats = new Seat[count];
+        humans = new ForgeBackend[count];
+        aiNames = new String[count];
         this.db = db;
         this.matchId = matchId;
+        this.aiPacing = aiPacing;
+        pacer = aiPacing == null || aiPacing == AiPacing.Instant ? null : new AiActionPacer(aiPacing);
+    }
+
+    public record Occupant(int lobbySlot, String participantId, Seat deck, boolean human, String aiProfile) {
+        public Occupant(int lobbySlot, String participantId, Seat deck, boolean human) {
+            this(lobbySlot, participantId, deck, human, null);
+        }
+
+        public Occupant {
+            if (lobbySlot < 1 || lobbySlot > 4 || participantId == null || participantId.isBlank()
+                    || deck == null || deck.deck() == null || deck.deck().isEmpty() || human && aiProfile != null)
+                throw new IllegalArgumentException("Invalid match occupant");
+            deck = new Seat(deck.name(), Map.copyOf(deck.deck()), Map.copyOf(deck.overrides()),
+                    Map.copyOf(deck.sideboard()), deck.companion(), List.copyOf(deck.commanders()),
+                    List.copyOf(deck.schemes()), deck.life());
+        }
+    }
+
+    private List<Occupant> roster;
+    private final java.util.Set<ForgeBackend> connected = new java.util.HashSet<>();
+
+    /** Direct experimental setup. Missing lobby slots are omitted; seat IDs are roster indices plus one. */
+    public static ForgeMatch multiplayer(CardDb db, String matchId, List<Occupant> occupants) {
+        return multiplayer(db, matchId, occupants, AiPacing.Instant);
+    }
+
+    public static ForgeMatch multiplayer(CardDb db, String matchId, List<Occupant> occupants, AiPacing aiPacing) {
+        List<Occupant> ordered = occupants.stream().sorted(java.util.Comparator.comparingInt(Occupant::lobbySlot)).toList();
+        if (ordered.size() < 2 || ordered.size() > 4 || ordered.stream().noneMatch(Occupant::human)
+                || ordered.stream().map(Occupant::lobbySlot).distinct().count() != ordered.size()
+                || ordered.stream().map(Occupant::participantId).distinct().count() != ordered.size())
+            throw new IllegalArgumentException("Expected two to four unique occupied slots and at least one human");
+        ForgeMatch room = new ForgeMatch(db, matchId, ordered.size(), java.util.Objects.requireNonNull(aiPacing));
+        room.roster = ordered;
+        room.setCommanderGame(true);
+        for (int i = 0; i < ordered.size(); i++) {
+            Occupant occupant = ordered.get(i);
+            if (occupant.human()) new ForgeBackend(db, room, i, occupant.deck());
+            else room.addAi(i, occupant.deck(), occupant.deck().name());
+        }
+        return room;
+    }
+
+    public List<Occupant> roster() { return roster; }
+
+    public ForgeBackend humanController(int logicalSeat) {
+        return humans[logicalSeat - 1];
     }
 
     public String matchId() { return matchId; }
 
+    boolean usesSharedPresentation() { return aiPacing != null; }
+
+    private void publish(GameEvent event) {
+        long revision = pacer == null ? 0 : pacer.revision();
+        for (ForgeBackend backend : humans) if (backend != null) {
+            backend.publishGameEvent(event);
+        }
+        if (pacer == null || game.getAge() != GameStage.Play || Thread.currentThread() != thread
+                || game.isGameOver() || Thread.holdsLock(game)) return;
+        var action = pacer.classify(game, event, this::stackVisible);
+        if (action == null) return;
+        for (ForgeBackend backend : humans) if (backend != null
+                && (backend.hasPendingHostedDecision()
+                    || backend.concedeAsked() && backend.player() != null && !backend.player().hasLost())) return;
+        // All recipients were updated before this point. No session lock or event-subscriber monitor
+        // is held while waiting, and the game thread cannot publish another action ahead of this one.
+        pacer.pause(action, revision);
+    }
+
+    private boolean stackVisible(forge.game.spellability.SpellAbilityStackInstance item) {
+        for (ForgeBackend backend : humans) {
+            if (backend != null && backend.hasVisibleStackItem(item)) return true;
+        }
+        return false;
+    }
+
     synchronized void addHuman(int index, ForgeBackend backend, Seat seat) {
+        requireUnoccupied(index);
         humans[index] = backend;
         seats[index] = seat;
         maybeStart();
     }
 
     public synchronized void addAi(int index, Seat seat, String name) {
-        humans[index] = null;
+        requireUnoccupied(index);
         seats[index] = seat;
-        if (name != null) aiName = name;
+        aiNames[index] = name == null ? "Forge AI" : name;
         maybeStart();
     }
 
-    private int humanSeats() { return (humans[0] != null ? 1 : 0) + (humans[1] != null ? 1 : 0); }
+    private void requireUnoccupied(int index) {
+        if (thread != null || seats[index] != null) throw new IllegalStateException("Seat already occupied: " + index);
+    }
+
+    private int humanSeats() { return (int) java.util.Arrays.stream(humans).filter(java.util.Objects::nonNull).count(); }
 
     /** A human seat's client sent its ConnectReq (reconnects are not supported yet). */
     synchronized void ready(ForgeBackend b) {
-        ready++;
+        if (indexOf(b) < 0) throw new IllegalArgumentException("Unregistered controller");
+        connected.add(b);
         maybeStart();
     }
 
     /** Both seats are defined and every human seat's client has connected. */
     private void maybeStart() {
-        if (thread != null || seats[0] == null || seats[1] == null || ready < humanSeats()) return;
+        if (hostingStopped || thread != null || java.util.Arrays.stream(seats).anyMatch(java.util.Objects::isNull) || humanSeats() == 0 || connected.size() < humanSeats()) return;
         thread = new Thread(this::run, "forge-game");
         thread.setDaemon(true);
         thread.start();
@@ -124,23 +217,73 @@ public final class ForgeMatch {
      * decisions wake up and apply it on the game thread ({@link #applyConcessions}); with the AI the next game event does.
      */
     void conceded(ForgeBackend b) {
+        if (pacer != null) pacer.cancelWait();
         System.out.println("[mtga] seat " + indexOf(b) + " concedes");
         for (ForgeBackend o : humans) if (o != null && o != b) o.wakeConcede();
     }
 
     /** Game thread: every seat that asked to concede loses now. True if that ended something just now. */
+    private boolean applyingConcessions;
+
     boolean applyConcessions() {
         Game g = game;
-        if (g == null || g.isGameOver()) return false;
-        boolean any = false;
-        for (ForgeBackend b : humans) {
-            if (b != null && b.concedeAsked() && b.player() != null && !b.player().conceded()) {
-                b.player().concede();
-                any = true;
+        if (g == null || applyingConcessions || g.isGameOver()) return false;
+        applyingConcessions = true;
+        try {
+            boolean any = false;
+            for (ForgeBackend b : humans) {
+                if (b != null && b.concedeAsked() && b.player() != null && !b.player().conceded()
+                        && (!b.isHosted() || !b.player().hasLost()) && !b.defersHostedConcession()) {
+                    b.player().concede();
+                    any = true;
+                }
             }
+            if (any) {
+                g.getAction().checkGameOverCondition();
+                if (!g.isGameOver()) {
+                    for (ForgeBackend b : humans) if (b != null && b.isHosted()) b.publishHostedLoss();
+                }
+            }
+            return g.isGameOver();
+        } finally {
+            applyingConcessions = false;
         }
-        if (any) g.getAction().checkGameOverCondition();
-        return any;
+    }
+
+    void refreshHostedViews() {
+        for (ForgeBackend b : humans) if (b != null) b.refreshHostedView();
+        publishDecisionStatus();
+    }
+
+    /** Serialized on the game thread, with a separate cyclic projection for each viewer. */
+    void publishDecisionStatus() {
+        if (roster == null || roster.size() < 3) return;
+        int[] status = new int[humans.length];
+        for (int i = 0; i < humans.length; i++)
+            if (humans[i] != null) status[i] = humans[i].publicDecisionStatus();
+        for (ForgeBackend viewer : humans)
+            if (viewer != null) viewer.sendDecisionStatus(status);
+    }
+
+    void wakeHostedViews() {
+        if (pacer != null) pacer.cancelWait();
+        wakeDecisionStatus();
+    }
+
+    void wakeDecisionStatus() {
+        for (ForgeBackend b : humans) if (b != null) b.wakeHostedView();
+    }
+
+    /** Stop the authoritative game explicitly, independent of any participant's attachment. */
+    public void stopHostedGame() {
+        Thread gameThread;
+        synchronized (this) {
+            hostingStopped = true;
+            gameThread = thread;
+        }
+        if (pacer != null) pacer.cancelWait();
+        if (gameThread != null) gameThread.interrupt();
+        for (ForgeBackend b : humans) if (b != null) b.closeHostedSeat();
     }
 
     /** A client left: wake every other human seat's pending decision so the game ends instead of waiting for them. */
@@ -155,10 +298,10 @@ public final class ForgeMatch {
     void relayUi(ForgeBackend from, com.wizards.mtga.gre.UIMessage ui) {
         if (!ui.hasOnChat() && !ui.hasOnGenericEvent()) return;
         if (ui.hasOnChat()) System.out.println("[mtga] emote '" + ui.getOnChat().getText() + "' from seat " + indexOf(from));
-        for (ForgeBackend b : humans) if (b != null && b != from) b.deliverUi(ui);
+        for (ForgeBackend b : humans) if (b != null && b != from) b.deliverUi(from.player(), ui);
     }
 
-    private int indexOf(ForgeBackend b) { return humans[0] == b ? 0 : humans[1] == b ? 1 : -1; }
+    private int indexOf(ForgeBackend b) { return java.util.Arrays.asList(humans).indexOf(b); }
 
     boolean opponentLeft(ForgeBackend me) {
         for (ForgeBackend b : humans) if (b != null && b != me && b.isDisconnected()) return true;
@@ -213,9 +356,18 @@ public final class ForgeMatch {
             runMatch();
         } catch (Throwable t) {
             if (t instanceof InterruptedException || t.getCause() instanceof InterruptedException) return;
+            if (t instanceof forge.game.player.PlayerDecisionCancelled) {
+                System.getLogger(ForgeMatch.class.getName()).log(System.Logger.Level.WARNING,
+                        "Hosted match stopped because a player left during a decision Forge could not safely continue.");
+            }
             System.out.println("[mtga] game thread died: " + t);
             t.printStackTrace(System.out);
-            for (ForgeBackend b : humans) if (b != null) b.matchAborted();
+            for (ForgeBackend b : humans) if (b != null) {
+                if (b.isHosted()) b.closeHostedSeat();
+                else b.matchAborted();
+            }
+        } finally {
+            for (ForgeBackend b : humans) if (b != null) b.retireHostedSeat();
         }
     }
 
@@ -237,8 +389,8 @@ public final class ForgeMatch {
         if (momir) rules.setRandomCopyPool(pc -> db.grpId(pc.getName()) != 0);
         rules.setGamesPerMatch(gamesToWin * 2 - 1);
         List<RegisteredPlayer> players = new ArrayList<>();
-        Map<String, Integer>[] main = new Map[2];
-        for (int i = 0; i < 2; i++) {
+        Map<String, Integer>[] main = new Map[seats.length];
+        for (int i = 0; i < seats.length; i++) {
             main[i] = new LinkedHashMap<>(seats[i].deck());
             forge.deck.Deck deck = ForgeSmoke.deck(i == 0 ? "You" : "Opponent", seats[i].deck());
             // the sideboard is Forge's Sideboard zone in the game: Wish / Burning Wish / Learn reach "outside the game" there
@@ -269,16 +421,21 @@ public final class ForgeMatch {
                 if (avatar == null) throw new IllegalStateException("Forge has no card " + MOMIR_AVATAR);
                 deck.getOrCreate(forge.deck.DeckSection.Avatar).add(avatar, 1);
             }
-            RegisteredPlayer rp = brawl || archenemy || momir ? RegisteredPlayer.forVariants(2, variants, deck, schemes, boss, null, null) : new RegisteredPlayer(deck);
+            if (roster != null) {
+                String problem = forge.deck.DeckFormat.Commander.getDeckConformanceProblem(deck);
+                if (problem != null) throw new IllegalStateException("Probe seat " + (i + 1) + ": " + problem);
+            }
+            RegisteredPlayer rp = brawl || archenemy || momir ? RegisteredPlayer.forVariants(seats.length, variants, deck, schemes, boss, null, null) : new RegisteredPlayer(deck);
             if (seats[i].life() > 0) rp.setStartingLife(seats[i].life());
-            rp.setPlayer(humans[i] != null ? humans[i].newLobbyPlayer() : GamePlayerUtil.createAiPlayer(aiName, 1, ""));
+            String aiProfile = roster == null ? null : roster.get(i).aiProfile();
+            rp.setPlayer(humans[i] != null ? humans[i].newLobbyPlayer() : GamePlayerUtil.createAiPlayer(aiNames[i], 1, aiProfile));
             players.add(rp);
         }
         Match match = new Match(rules, players, "MTGA");
 
         for (int gameNo = 1; ; gameNo++) {
             Map<String, Integer> grpByName = new HashMap<>();
-            for (int i = 0; i < 2; i++) {
+            for (int i = 0; i < seats.length; i++) {
                 for (String n : main[i].keySet()) grpByName.put(n, db.grpId(n));
                 for (String n : seats[i].sideboard().keySet()) grpByName.put(n, db.grpId(n));
                 if (seats[i].companion() != null) grpByName.put(seats[i].companion(), db.grpId(seats[i].companion()));
@@ -286,16 +443,24 @@ public final class ForgeMatch {
             }
             Game game = match.createGame();
             this.game = game;
-            for (int i = 0; i < 2; i++) {
+            List<Player> logicalPlayers = players.stream().map(registered ->
+                    game.getPlayers().stream().filter(p -> p.getLobbyPlayer() == registered.getPlayer())
+                            .findFirst().orElseThrow()).toList();
+            for (int i = 0; i < seats.length; i++) {
                 if (humans[i] == null) continue;
                 // the printings the viewer chose win over the opponent's for a card both play
                 Map<String, Integer> view = new HashMap<>(grpByName);
-                if (seats[1 - i].overrides() != null) view.putAll(seats[1 - i].overrides());
+                for (int j = 0; j < seats.length; j++) {
+                    if (j != i && seats[j].overrides() != null) view.putAll(seats[j].overrides());
+                }
                 if (seats[i].overrides() != null) view.putAll(seats[i].overrides());
-                Player me = game.getPlayers().get(i);
+                Player me = logicalPlayers.get(i);
                 humans[i].setDeclaredCompanion(seats[i].companion());
-                humans[i].bind(game, me, game.getPlayers().get(1 - i), view, StateSync.matchInfo(gameNo, gamesToWin, minDeck(seats[i].deck()), brawl));
+                humans[i].bind(game, me, logicalPlayers, view, StateSync.matchInfo(gameNo, gamesToWin, minDeck(seats[i].deck()), brawl));
             }
+            if (usesSharedPresentation()) game.subscribeToEvents(new Object() {
+                @Subscribe @AllowConcurrentEvents public void on(GameEvent event) { publish(event); }
+            });
             game.setNoGUIUser();
             mulliganOpened = false;
             try {
@@ -315,9 +480,9 @@ public final class ForgeMatch {
             if (matchOver) return;
 
             // every human seat sideboards at once (each client has its own timer); a seat that concedes or leaves ends the match
-            Map<String, Integer>[] chosen = new Map[2];
-            Thread[] threads = new Thread[2];
-            for (int i = 0; i < 2; i++) {
+            Map<String, Integer>[] chosen = new Map[seats.length];
+            Thread[] threads = new Thread[seats.length];
+            for (int i = 0; i < seats.length; i++) {
                 if (humans[i] == null) continue;
                 // the sideboard is every card of the deck and sideboard that the main deck doesn't play now
                 Map<String, Integer> side = new LinkedHashMap<>(seats[i].deck());
@@ -335,13 +500,13 @@ public final class ForgeMatch {
             }
             for (Thread t : threads) if (t != null) t.join();
             boolean ended = false;
-            for (int i = 0; i < 2; i++) ended |= humans[i] != null && chosen[i] == null;
+            for (int i = 0; i < seats.length; i++) ended |= humans[i] != null && chosen[i] == null;
             if (ended) {
                 // a seat that is still here wins the match by forfeit
-                for (int i = 0; i < 2; i++) if (humans[i] != null && chosen[i] != null && !humans[i].isDisconnected()) humans[i].matchWonByForfeit();
+                for (int i = 0; i < seats.length; i++) if (humans[i] != null && chosen[i] != null && !humans[i].isDisconnected()) humans[i].matchWonByForfeit();
                 return;
             }
-            for (int i = 0; i < 2; i++) {
+            for (int i = 0; i < seats.length; i++) {
                 if (humans[i] == null) continue;
                 main[i] = chosen[i];
                 CardPool pool = players.get(i).getDeck().getMain();

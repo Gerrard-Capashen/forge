@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
  * image fetcher and cached on disk. The client process itself stays without internet access; this process is the only
  * one that talks to Scryfall. 404 when the card has no art (unknown id, no URL, every download failed).
  */
-public final class ArtServer {
+public final class ArtServer implements AutoCloseable {
     private static final int MIN_ART_ID = 9_000_000;
     private static final long WAIT_SECONDS = 60;
 
@@ -28,6 +28,8 @@ public final class ArtServer {
     private final Map<Integer, CardDb.ArtRef> refs;
     private final ArtFetcher fetcher = new ArtFetcher();
     private final MtgPicsArt mtgpics = new MtgPicsArt();
+    private HttpServer http;
+    private java.util.concurrent.ExecutorService workers;
     private final java.util.Map<String, com.sun.net.httpserver.HttpHandler> extra = new java.util.LinkedHashMap<>();
 
     /** Another loopback service on this HTTP server (before {@link #start}), e.g. the friends endpoints under {@code /social/}. */
@@ -56,17 +58,26 @@ public final class ArtServer {
     }
 
     public void start() throws Exception {
-        HttpServer http = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 16);
+        http = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 16);
         http.createContext("/art/", this::handle);
         http.createContext("/event/", this::handleEvent);
         extra.forEach(http::createContext);
-        http.setExecutor(Executors.newCachedThreadPool(r -> {
+        workers = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "art-http");
             t.setDaemon(true);
             return t;
-        }));
+        });
+        http.setExecutor(workers);
         http.start();
-        System.out.println("[mtga] Art server listening on 127.0.0.1:" + port + " (" + refs.size() + " generated art ids)");
+        System.out.println("[mtga] Art server listening on 127.0.0.1:" + localPort() + " (" + refs.size() + " generated art ids)");
+    }
+
+    public int localPort() { return http.getAddress().getPort(); }
+
+    @Override public void close() {
+        if (http != null) http.stop(0);
+        if (workers != null) workers.shutdownNow();
+        fetcher.close();
     }
 
     private void handle(HttpExchange ex) {

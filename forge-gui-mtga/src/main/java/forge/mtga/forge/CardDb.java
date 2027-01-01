@@ -8,8 +8,11 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /** Read-only view of the client's SQLite card database: GrpId &lt;-&gt; English card name, card abilities, prompts. */
 public final class CardDb {
@@ -33,6 +36,14 @@ public final class CardDb {
 
     private final List<Printing> printings = new ArrayList<>();
     private final Map<Integer, Integer> primaryOfAlternate = new HashMap<>();   // alternate printing -> primary printing of the same card
+    private final Set<Integer> deckPrintings = new HashSet<>();
+    private record PrintingKey(String name, String set, String collector) {
+        private PrintingKey {
+            name = name.toLowerCase(Locale.ROOT);
+            set = set.toUpperCase(Locale.ROOT);
+        }
+    }
+    private final Map<PrintingKey, Integer> printingByEdition = new HashMap<>();
     private final Map<Integer, Integer> primaryByTitle = new HashMap<>();       // title -> its newest primary printing
     private final Map<Integer, Integer> alternateTitles = new HashMap<>();      // alternate printing -> title of the card it is a printing of
 
@@ -48,6 +59,13 @@ public final class CardDb {
     public List<Printing> printings() { return printings; }
 
     /**
+    public boolean isDeckPrinting(int grpId) { return deckPrintings.contains(grpId); }
+
+    /** Resolve an exact printing from a deck export, or use 0 when that printing is unavailable. */
+    public int printingId(String name, String set, String collector) {
+        return set == null || collector == null ? 0 : printingByEdition.getOrDefault(new PrintingKey(name, set, collector), 0);
+    }
+
      * The primary printing of a card given any printing of it. The client only owns, legalises and plays primary rows
      * (FormatManagerUtils.IsCardLegalForFormat): a deck holding an alternate printing (a Secret Lair or showcase version, an Omenpaths
      * reskin) shows its copies as missing wildcards and "not legal in this format". Faces of two-sided and split cards, tokens and
@@ -75,7 +93,7 @@ public final class CardDb {
             // Alchemy "A-" sprite) there is also a plain Formatted=0 row. Split cards are titled "Commit /// Memory".
             try (ResultSet rs = st.executeQuery(
                     "select c.GrpId, coalesce(p.Loc, f.Loc), c.IsPrimaryCard, c.IsToken, c.IsDigitalOnly, c.IsRebalanced, c.TitleId, c.AbilityIds, "
-                            + "c.AbilityIdToLinkedTokenGrpId, c.Power, c.Toughness, c.LinkedFaceGrpIds, c.ExpansionCode, c.DigitalReleaseSet, c.ArtId, c.InterchangeableTitleId "
+                            + "c.AbilityIdToLinkedTokenGrpId, c.Power, c.Toughness, c.LinkedFaceGrpIds, c.ExpansionCode, c.DigitalReleaseSet, c.ArtId, c.InterchangeableTitleId, c.CollectorNumber "
                             + "from Cards c left join Localizations_enUS p on p.LocId = c.TitleId and p.Formatted = 0 "
                             + "left join Localizations_enUS f on f.LocId = c.TitleId and f.Formatted = 1 where coalesce(p.Loc, f.Loc) is not null")) {
                 while (rs.next()) {
@@ -95,9 +113,14 @@ public final class CardDb {
                     if (rs.getInt(4) == 1) tokensByName.computeIfAbsent(name, k -> new ArrayList<>()).add(new int[] {grp, num(rs.getString(10)), num(rs.getString(11))});
                     // preferred printing for a name: primary, not a token, not digital-only/rebalanced; highest GrpId wins
                     boolean good = rs.getInt(3) == 1 && rs.getInt(4) == 0 && rs.getInt(5) == 0 && rs.getInt(6) == 0;
-                    if (rs.getInt(3) == 1 && rs.getInt(4) == 0) printings.add(new Printing(grp, name, rs.getString(13), rs.getString(14), rs.getInt(15)));
                     boolean primary = rs.getInt(3) == 1;
                     int title = rs.getInt(7);
+                    if (primary && rs.getInt(4) == 0) {
+                        String set = rs.getString(13), collector = rs.getString(17);
+                        printings.add(new Printing(grp, name, set, rs.getString(14), rs.getInt(15)));
+                        deckPrintings.add(grp);
+                        if (set != null && collector != null) printingByEdition.merge(new PrintingKey(name, set, collector), grp, Math::max);
+                    }
                     if (good) primaryByTitle.merge(title, grp, Math::max);
                     else if (!primary && rs.getInt(4) == 0 && (faces == null || faces.isBlank())) alternateTitles.put(grp, rs.getInt(16) != 0 ? rs.getInt(16) : title);
                     // a fallback row seen first must never win over a preferred one (Endurance: non-primary MH3 92050 vs primary SPG 91168)

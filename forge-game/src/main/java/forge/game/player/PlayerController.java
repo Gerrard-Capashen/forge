@@ -203,6 +203,8 @@ public abstract class PlayerController {
         reveal(cards, zone, owner, null, true);
     }
     public abstract void reveal(CardCollectionView cards, ZoneType zone, Player owner, String messagePrefix, boolean addMsgSuffix);
+    /** Observation only: GameAction calls this for public reveals after a player has left play. */
+    public void observePublicReveal(CardCollectionView cards, Player owner) { }
     public final void reveal(List<CardView> cards, ZoneType zone, PlayerView owner, String messagePrefix) {
         reveal(cards, zone, owner, null, true);
     }

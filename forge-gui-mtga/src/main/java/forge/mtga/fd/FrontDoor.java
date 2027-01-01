@@ -228,7 +228,7 @@ public final class FrontDoor {
         });
 
         // ---- play: Bot Play (vs the Forge AI) and Casual Play (vs another player) per format, see PlayQueues ----
-        on("GetPlayBladeQueueConfig", (s, r) -> queues.queueConfig(playableModes()).toString());
+        on("GetPlayBladeQueueConfig", (s, r) -> queues.queueConfig(playableModes(), customCommander).toString());
         on("EventGetActiveEventsV2", (s, r) -> {
             JsonArray bots = new JsonArray();
             bots.add(botEvent(BOT_EVENT, ForgeFormats.ANY, 100));
@@ -590,8 +590,12 @@ public final class FrontDoor {
         return p != null && p.coordinator() != null;
     }
 
+    private volatile boolean customCommander;
+
+    public void enableCustomCommander() { customCommander = true; }
+
     private JsonArray allEvents() {
-        JsonArray all = queues.eventInfos(playableModes());
+        JsonArray all = queues.eventInfos(playableModes(), customCommander);
         if (premierShown()) all.addAll(premier.eventInfos());
         all.addAll(events.eventInfos());
         all.addAll(archenemy.eventInfos());

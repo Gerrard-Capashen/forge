@@ -78,6 +78,9 @@ public class GameAction {
     private final Game game;
 
     private boolean holdCheckingStaticAbilities = false;
+    private int staticAbilityCheckDepth;
+    private boolean speculativeStaticAbilities;
+    private final Set<Runnable> staticAbilityObservers = new LinkedHashSet<>();
 
     private final static Comparator<StaticAbility> effectOrder = Comparator.comparing(StaticAbility::isCharacteristicDefining).reversed()
             .thenComparing(StaticAbility::getTimestamp);
@@ -1104,8 +1107,46 @@ public class GameAction {
         if (game.isGameOver()) {
             return;
         }
+        staticAbilityCheckDepth++;
         game.getTracker().freeze(); //prevent views flickering during while updating for state-based effects
+        boolean completed = false;
+        try {
+            applyStaticAbilities(affectedCards, preList, enteringWith);
+            if (runEvents && !affectedCards.isEmpty()) {
+                game.fireEvent(new GameEventCardStatsChanged(affectedCards));
+            }
+            completed = true;
+        } finally {
+            try {
+                game.getTracker().unfreeze();
+            } finally {
+                --staticAbilityCheckDepth;
+                if (staticAbilityCheckDepth == 0) {
+                    speculativeStaticAbilities = !completed || !preList.isEmpty();
+                    if (!completed) staticAbilityObservers.clear();
+                }
+            }
+        }
+        // An LKI pass substitutes hypothetical cards for real cards. Wait for a real-board pass.
+        if (!isStaticAbilityStateUnsettled() && !staticAbilityObservers.isEmpty()) {
+            List<Runnable> observers = new ArrayList<>(staticAbilityObservers);
+            staticAbilityObservers.clear();
+            observers.forEach(Runnable::run);
+        }
+    }
 
+    /** Whether continuous effects are being recomputed or reflect hypothetical cards. Game thread only. */
+    public boolean isStaticAbilityStateUnsettled() {
+        return staticAbilityCheckDepth != 0 || speculativeStaticAbilities;
+    }
+
+    /** Coalesce a game-thread presentation callback until a real-board recalculation settles. */
+    public void afterStaticAbilities(Runnable observer) {
+        if (isStaticAbilityStateUnsettled()) staticAbilityObservers.add(observer);
+        else observer.run();
+    }
+
+    private void applyStaticAbilities(final Set<Card> affectedCards, final CardCollectionView preList, final Set<Card> enteringWith) {
         final Map<StaticAbilityLayer, Set<Card>> affectedPerLayer = Maps.newHashMap();
 
         // remove old effects
@@ -1286,12 +1327,6 @@ public class GameAction {
         if (affectedPerLayer.containsKey(StaticAbilityLayer.RULES)) {
             affectedPerLayer.get(StaticAbilityLayer.RULES).forEach(Card::updateNonAbilityTextForView);
         }
-        // TODO filter out old copies from zone change
-
-        if (runEvents && !affectedCards.isEmpty()) {
-            game.fireEvent(new GameEventCardStatsChanged(affectedCards));
-        }
-        game.getTracker().unfreeze();
     }
 
     private StaticAbility findStaticAbilityToApply(StaticAbilityLayer layer, List<StaticAbility> staticsForLayer, CardCollectionView preList, Map<StaticAbility, CardCollectionView> affectedPerAbility,
@@ -2022,6 +2057,7 @@ public class GameAction {
                 reason = GameEndReason.AllOpposingTeamsLost;
             }
             else {
+                if (losers != null) game.fireEvent(new GameEventPlayerStatsChanged(losers));
                 return;
             }
         }
@@ -2273,6 +2309,9 @@ public class GameAction {
                 continue;
             }
             p.getController().reveal(cards, zt, cardOwner, messagePrefix, msgAddSuffix);
+        }
+        for (Player observer : game.getLostPlayers()) {
+            observer.getController().observePublicReveal(cards, cardOwner);
         }
     }
 
